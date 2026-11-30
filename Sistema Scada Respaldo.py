@@ -530,7 +530,7 @@ def calcular_color_colonia(props, pozos_con_incidencia):
     suma_afectacion = 0.0
     tiene_incidencia_activa = False
     
-    for i in range(1, 11):
+    for i in range(1, 13):
         pozo_col = props.get(f'Pozo_{i}')
         afectacion_col = props.get(f'Afectacion_{i}')
         
@@ -576,7 +576,7 @@ def calcular_color_sector(props, pozos_con_incidencia):
     suma_afectacion = 0.0
     tiene_incidencia_activa = False
     
-    for i in range(1, 11):
+    for i in range(1, 13):
         pozo_col = props.get(f'Pozo_{i}')
         afectacion_col = props.get(f'Afectacion_{i}')
         
@@ -3991,7 +3991,7 @@ if tab_activa == "mapa":
                         colonias_html = "<br>".join([f"• {c}" for c in lista_c])
                     lista_colonias_sec_tooltip.append(colonias_html)
                     
-                    for i in range(1, 11):
+                    for i in range(1, 13):
                         pozo_sec = row.get(f'Pozo_{i}')
                         afectacion_sec = row.get(f'Afectacion_{i}')
                         if pd.notna(pozo_sec):
@@ -4759,7 +4759,7 @@ elif tab_activa == "incidencias":
                                 pozos_activos_dict[p_num] = str(r_inc_act.get('ESTATUS', '')).upper()
 
                     pozos_afectaciones_html = ""
-                    for i in range(1, 11):
+                    for i in range(1, 13):
                         p_field = f'Pozo_{i}'
                         a_field = f'Afectacion_{i}'
                         if p_field in r_sec and pd.notnull(r_sec[p_field]) and str(r_sec[p_field]).strip():
