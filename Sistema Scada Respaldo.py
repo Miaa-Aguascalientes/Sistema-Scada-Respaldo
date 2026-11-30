@@ -6152,45 +6152,82 @@ elif tab_activa == "tanques":
 import pandas as pd
 import plotly.express as px
 
-# Ajusta aquí las posibles llaves de las 3 fases dentro de cada entrada de Diccionario_pozos
-CLAVES_FASES = [
-    ("i1", "i2", "i3"),
-    ("corriente_1", "corriente_2", "corriente_3"),
-    ("amp_1", "amp_2", "amp_3"),
-    ("l1", "l2", "l3"),
-    ("amperaje_l1", "amperaje_l2", "amperaje_l3"),
-]
+
+def _resolver_valor_numerico(valor, fuente_valores=None):
+    """Convierte un valor directo o resuelve un nombre de tag (ej. PZ_002_TRC_CORR_L1) a float."""
+    if valor is None:
+        return None
+
+    if isinstance(valor, (int, float)):
+        return float(valor)
+
+    if isinstance(valor, dict):
+        for k in ("valor", "val", "lectura", "actual", "value", "amperaje"):
+            if k in valor and isinstance(valor[k], (int, float)):
+                return float(valor[k])
+        return None
+
+    if isinstance(valor, str):
+        texto = valor.strip()
+        # Si ya viene como número en texto
+        try:
+            return float(texto.replace(",", "."))
+        except ValueError:
+            pass
+
+        # Si viene como nombre de tag (ej. PZ_002_TRC_CORR_L1), buscarlo en fuente_valores o globals()
+        for origen in (fuente_valores, globals()):
+            if isinstance(origen, dict) and texto in origen:
+                objetivo = origen[texto]
+                if isinstance(objetivo, (int, float)):
+                    return float(objetivo)
+                if isinstance(objetivo, dict):
+                    for k in ("valor", "val", "lectura", "actual", "value", "amperaje"):
+                        if k in objetivo and isinstance(objetivo[k], (int, float)):
+                            return float(objetivo[k])
+
+    return None
 
 
-def _extraer_tres_corrientes(datos_pozo: dict):
+def _extraer_amperajes_l1_l2_l3(datos_pozo: dict, fuente_valores=None):
+    """Extrae las 3 corrientes usando amperaje_L1, amperaje_L2, amperaje_L3 o sufijos _CORR_L1..L3."""
     if not isinstance(datos_pozo, dict):
-        return None, None, None
+        return None, None, None, ("", "", "")
 
-    for k1, k2, k3 in CLAVES_FASES:
-        if k1 in datos_pozo and k2 in datos_pozo and k3 in datos_pozo:
-            try:
-                v1 = float(datos_pozo[k1])
-                v2 = float(datos_pozo[k2])
-                v3 = float(datos_pozo[k3])
-                return v1, v2, v3
-            except (TypeError, ValueError):
-                return None, None, None
+    # 1. Buscar llaves exactas amperaje_L1, amperaje_L2, amperaje_L3 (insensible a mayúsculas)
+    mapa_lower = {str(k).lower(): k for k in datos_pozo.keys()}
+    if "amperaje_l1" in mapa_lower and "amperaje_l2" in mapa_lower and "amperaje_l3" in mapa_lower:
+        raw1 = datos_pozo[mapa_lower["amperaje_l1"]]
+        raw2 = datos_pozo[mapa_lower["amperaje_l2"]]
+        raw3 = datos_pozo[mapa_lower["amperaje_l3"]]
 
-    # Búsqueda alternativa por coincidencia parcial en nombres de clave
-    candidatos = []
+        v1 = _resolver_valor_numerico(raw1, fuente_valores)
+        v2 = _resolver_valor_numerico(raw2, fuente_valores)
+        v3 = _resolver_valor_numerico(raw3, fuente_valores)
+
+        tags = (
+            str(raw1) if isinstance(raw1, str) else "amperaje_L1",
+            str(raw2) if isinstance(raw2, str) else "amperaje_L2",
+            str(raw3) if isinstance(raw3, str) else "amperaje_L3",
+        )
+        return v1, v2, v3, tags
+
+    # 2. Respaldo por sufijos _CORR_L1, _CORR_L2, _CORR_L3 o _L1, _L2, _L3
+    t1 = t2 = t3 = ""
+    v1 = v2 = v3 = None
     for clave, valor in datos_pozo.items():
-        c_low = str(clave).lower()
-        if any(tok in c_low for tok in ("amp", "corr", "i1", "i2", "i3", "fase", "l1", "l2", "l3")):
-            try:
-                candidatos.append((c_low, float(valor)))
-            except (TypeError, ValueError):
-                continue
+        c_up = str(clave).upper()
+        if c_up.endswith(("_CORR_L1", "_L1")) and v1 is None:
+            t1 = str(valor) if isinstance(valor, str) else str(clave)
+            v1 = _resolver_valor_numerico(valor, fuente_valores)
+        elif c_up.endswith(("_CORR_L2", "_L2")) and v2 is None:
+            t2 = str(valor) if isinstance(valor, str) else str(clave)
+            v2 = _resolver_valor_numerico(valor, fuente_valores)
+        elif c_up.endswith(("_CORR_L3", "_L3")) and v3 is None:
+            t3 = str(valor) if isinstance(valor, str) else str(clave)
+            v3 = _resolver_valor_numerico(valor, fuente_valores)
 
-    if len(candidatos) >= 3:
-        candidatos.sort(key=lambda item: item[0])
-        return candidatos[0][1], candidatos[1][1], candidatos[2][1]
-
-    return None, None, None
+    return v1, v2, v3, (t1, t2, t3)
 
 
 def _clasificar_separacion(separacion_pct: float):
@@ -6204,7 +6241,7 @@ def _clasificar_separacion(separacion_pct: float):
         return "> 25% (Verde)", "#00e676"
 
 
-def construir_dataframe_corrientes(diccionario_pozos: dict) -> pd.DataFrame:
+def construir_dataframe_corrientes(diccionario_pozos: dict, fuente_valores=None) -> pd.DataFrame:
     filas = []
     if not isinstance(diccionario_pozos, dict):
         return pd.DataFrame()
@@ -6213,15 +6250,13 @@ def construir_dataframe_corrientes(diccionario_pozos: dict) -> pd.DataFrame:
         if not isinstance(info, dict):
             continue
 
-        i1, i2, i3 = _extraer_tres_corrientes(info)
-        if i1 is None or i2 is None or i3 is None:
+        l1, l2, l3, tags = _extraer_amperajes_l1_l2_l3(info, fuente_valores)
+        if l1 is None or l2 is None or l3 is None:
             continue
 
-        corrientes = [i1, i2, i3]
+        corrientes = [l1, l2, l3]
         promedio = sum(corrientes) / 3.0
-        max_i = max(corrientes)
-        min_i = min(corrientes)
-        delta_i = max_i - min_i
+        delta_i = max(corrientes) - min(corrientes)
         separacion_pct = (delta_i / promedio * 100.0) if promedio > 0 else 0.0
         rango_label, color_hex = _clasificar_separacion(separacion_pct)
 
@@ -6229,14 +6264,14 @@ def construir_dataframe_corrientes(diccionario_pozos: dict) -> pd.DataFrame:
 
         filas.append({
             "Pozo": nombre_pozo,
-            "ID": str(pozo_id),
-            "Fase 1 (A)": round(i1, 2),
-            "Fase 2 (A)": round(i2, 2),
-            "Fase 3 (A)": round(i3, 2),
+            "amperaje_L1 (A)": round(l1, 2),
+            "amperaje_L2 (A)": round(l2, 2),
+            "amperaje_L3 (A)": round(l3, 2),
             "Promedio (A)": round(promedio, 2),
             "Máx - Mín (A)": round(delta_i, 2),
             "Separación (%)": round(separacion_pct, 2),
             "Estado": rango_label,
+            "Tags L1/L2/L3": " | ".join(t for t in tags if t),
             "_color": color_hex,
         })
 
@@ -6247,12 +6282,17 @@ def construir_dataframe_corrientes(diccionario_pozos: dict) -> pd.DataFrame:
 
 
 # --- SECCIÓN DE PESTAÑA 4: ANÁLISIS ENERGÉTICO DE CORRIENTES DE POZOS ---
-st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos")
+st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos (L1 / L2 / L3)")
 
+# Si tienes un diccionario aparte con los valores numéricos de cada tag (ej. valores_scada), pásalo aquí:
+# df_corrientes = construir_dataframe_corrientes(Diccionario_pozos, fuente_valores=valores_scada)
 df_corrientes = construir_dataframe_corrientes(Diccionario_pozos)
 
 if df_corrientes.empty:
-    st.warning("No se encontraron lecturas válidas de tres corrientes en `Diccionario_pozos`.")
+    st.warning(
+        "No se encontraron valores numéricos para `amperaje_L1`, `amperaje_L2` y `amperaje_L3` en `Diccionario_pozos`. "
+        "Si esos campos contienen nombres de tags (como `PZ_002_TRC_CORR_L1`), pasa el diccionario de lecturas en `fuente_valores`."
+    )
 else:
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Pozos Analizados", len(df_corrientes))
@@ -6292,8 +6332,8 @@ else:
         y="Separación (%)",
         color="Estado",
         color_discrete_map=mapa_colores,
-        hover_data=["Fase 1 (A)", "Fase 2 (A)", "Fase 3 (A)", "Promedio (A)", "Máx - Mín (A)"],
-        title="Separación Porcentual de Corrientes por Pozo",
+        hover_data=["amperaje_L1 (A)", "amperaje_L2 (A)", "amperaje_L3 (A)", "Promedio (A)", "Máx - Mín (A)", "Tags L1/L3" if False else "Tags L1/L2/L3"],
+        title="Separación Porcentual de Corrientes (L1, L2, L3) por Pozo",
     )
     fig_barras.update_layout(
         template="plotly_dark",
@@ -6309,13 +6349,14 @@ else:
 
     cols_mostrar = [
         "Pozo",
-        "Fase 1 (A)",
-        "Fase 2 (A)",
-        "Fase 3 (A)",
+        "amperaje_L1 (A)",
+        "amperaje_L2 (A)",
+        "amperaje_L3 (A)",
         "Promedio (A)",
         "Máx - Mín (A)",
         "Separación (%)",
         "Estado",
+        "Tags L1/L2/L3",
     ]
 
     st.dataframe(
