@@ -4036,7 +4036,7 @@ if tab_activa == "mapa":
                     if afectacion_val > 0:
                         border_color_final = color_dinamico
                         weight_final = 2.5
-                        opacity_final = 0.35
+                        opacity_final = 0.45
                     else:
                         border_color_final = '#2980B9'
                         weight_final = 1.5
