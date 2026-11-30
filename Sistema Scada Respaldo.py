@@ -5556,7 +5556,7 @@ elif tab_activa == "tanques":
             overflow: hidden;
             text-overflow: ellipsis;
         }
-        .tm-card-title { color: #edf3fb; font-size: 1.08rem; font-weight: 700; overflow-wrap: anywhere; line-height: 1.2; }
+        .tm-card-title { color: #ffffff; font-size: 1.08rem; font-weight: 700; overflow-wrap: anywhere; line-height: 1.2; }
         .tm-card-title b { margin-right: 6px; color: #00d4ff; font-weight: 800; }
         .tm-card-sub { color: #8fa9c2; font-size: 0.78rem; margin: 2px 0 10px; font-variant-numeric: tabular-nums; }
         .tm-hero-row { display: flex; align-items: stretch; gap: 10px; margin: 4px 0 10px; flex-wrap: nowrap; }
@@ -5794,10 +5794,6 @@ elif tab_activa == "tanques":
         area_m2 = capacity / max_level
 
         summary["volume_m3"] = area_m2 * summary["level_m"]
-        age = end - summary["timestamp"]
-        recent = age.between(pd.Timedelta(0), pd.Timedelta(minutes=max_age_minutes))
-
-        summary["volume_m3"] = summary["volume_m3"].where(recent)
         summary["storage_pct"] = 100 * summary["volume_m3"] / capacity
 
         coverage_end = start + expected_readings * interval
@@ -5866,40 +5862,50 @@ elif tab_activa == "tanques":
         st.caption(f"Corte de información: {end:%d/%m/%Y %H:%M}")
 
     def _build_level_chart(level_data, tank_info, start, end, gap_minutes=60):
-        level_data = level_data.sort_values("timestamp").copy()
+        df_plot = level_data.dropna(subset=["timestamp", "level_m"]).sort_values("timestamp").copy()
         fig = go.Figure()
 
-        breaks = (
-            level_data["timestamp"].diff().gt(pd.Timedelta(minutes=gap_minutes))
-            | level_data["level_m"].isna()
-            | level_data["level_m"].shift().isna()
-        )
-        level_data["_segment"] = breaks.cumsum()
-        valid = level_data.dropna(subset=["level_m"])
+        if not df_plot.empty:
+            breaks = (
+                df_plot["timestamp"].diff().gt(pd.Timedelta(minutes=gap_minutes))
+                | df_plot["level_m"].shift().isna()
+            )
+            filas = []
+            for idx, row in df_plot.iterrows():
+                if idx != df_plot.index[0] and bool(breaks.loc[idx]):
+                    filas.append({
+                        "timestamp": row["timestamp"] - pd.Timedelta(seconds=1),
+                        "level_m": np.nan,
+                    })
+                filas.append({
+                    "timestamp": row["timestamp"],
+                    "level_m": float(row["level_m"]),
+                })
 
-        for idx, (_, block) in enumerate(valid.groupby("_segment")):
-            multiple_points = len(block) > 1
+            df_merged = pd.DataFrame(filas)
             fig.add_trace(
                 go.Scatter(
-                    x=block["timestamp"],
-                    y=block["level_m"],
-                    mode="lines+markers" if multiple_points else "markers",
+                    x=df_merged["timestamp"],
+                    y=df_merged["level_m"],
+                    mode="lines+markers",
                     line={"color": "#00d4ff", "width": 1.6},
                     marker={"color": "#45e3ff", "size": 3.5, "symbol": "circle", "opacity": 0.85},
-                    fill="tozeroy" if multiple_points else None,
+                    fill="tozeroy",
                     fillcolor="rgba(0, 212, 255, 0.24)",
                     name="Nivel TQ",
-                    showlegend=(idx == 0),
+                    connectgaps=False,
                     hovertemplate="<b>%{y:.2f} m</b><extra></extra>",
                 )
             )
 
-        fig.add_hline(
-            y=float(tank_info["max_level_m"]),
-            line_color="#ffd18a",
-            line_dash="dash",
-            line_width=1.2,
-        )
+        max_lvl = pd.to_numeric(tank_info.get("max_level_m"), errors="coerce")
+        if pd.notna(max_lvl):
+            fig.add_hline(
+                y=float(max_lvl),
+                line_color="#ffd18a",
+                line_dash="dash",
+                line_width=1.2,
+            )
 
         fig.update_layout(
             yaxis_title="Niv/Tq",
@@ -5936,11 +5942,16 @@ elif tab_activa == "tanques":
         return fig
 
     def _render_tank(data, tank, start, end, gap_minutes, key):
-        display_name = str(tank["name"]).strip()
-        tank_id = str(tank.name)
+        nombre_tq_raw = str(tank.get("Nombre_tq") or tank.get("name") or "").strip()
+        tank_id = str(tank.name).strip()
 
-        if display_name.startswith(tank_id):
-            display_name = display_name[len(tank_id) :].lstrip(" -")
+        if nombre_tq_raw.startswith(tank_id):
+            nombre_texto = nombre_tq_raw[len(tank_id) :].lstrip(" -")
+        else:
+            nombre_texto = nombre_tq_raw
+
+        if not nombre_texto:
+            nombre_texto = nombre_tq_raw
 
         timestamp = tank["timestamp"]
         if pd.notna(timestamp):
@@ -5969,7 +5980,7 @@ elif tab_activa == "tanques":
         com_pct_txt = escape(_number(tank.get("communication_pct"), " %", 1))
 
         card_top_html = (
-            f'<div class="tm-card-title"><b>{escape(tank_id)}</b> {escape(display_name)}</div>'
+            f'<div class="tm-card-title"><b>{escape(tank_id)}</b> {escape(nombre_texto)}</div>'
             f'<div class="tm-card-sub">Lectura: {escape(lectura_txt)}</div>'
             f'<div class="tm-hero-row">'
             f'{tanquesito_html}'
@@ -6007,6 +6018,7 @@ elif tab_activa == "tanques":
             df = pd.read_sql("SELECT * FROM Diccionario_de_tanques", engine_telemetria)
             df_selected = df.copy()
             df_selected["nivel_tanque"] = df_selected["nivel_tanque"].astype("string").str.strip()
+            df_selected["Nombre_tq"] = df_selected["Nombre_tq"].astype("string").str.strip()
 
             df_full_tanks = pd.read_sql("SELECT ID_tanque, Sector, Distrito, Tipo, Vol_util FROM TANQUES", engine_telemetria)
 
@@ -6014,10 +6026,9 @@ elif tab_activa == "tanques":
                 df_full_tanks, left_on="TQ", right_on="ID_tanque", how="left"
             ).rename(columns={
                 "TQ": "tank_id",
-                "Nombre_tq": "name",
                 "Nivel_max": "max_level_m",
                 "Vol_util": "capacity_m3",
-            }).drop(columns=["ID_tanque"], errors="ignore")
+            }).assign(name=lambda d: d["Nombre_tq"]).drop(columns=["ID_tanque"], errors="ignore")
 
             tanks["max_level_m"] = pd.to_numeric(tanks["max_level_m"], errors="coerce")
             tanks["capacity_m3"] = pd.to_numeric(tanks["capacity_m3"], errors="coerce")
