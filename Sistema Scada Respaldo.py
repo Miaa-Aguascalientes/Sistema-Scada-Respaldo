@@ -5706,8 +5706,8 @@ elif tab_activa == "tanques":
         last = available_end if available_end is not None else data["timestamp"].max()
 
         if pd.isna(first) or pd.isna(last):
-            first = pd.Timestamp.now() - pd.Timedelta(days=7)
-            last = pd.Timestamp.now()
+            first = pd.Timestamp.now(tz=TIMEZONE).tz_localize(None) - pd.Timedelta(days=7)
+            last = pd.Timestamp.now(tz=TIMEZONE).tz_localize(None)
 
         quick_key = f"{key}_quick"
         dates_key = f"{key}_dates"
@@ -5770,10 +5770,9 @@ elif tab_activa == "tanques":
             return None
 
         start = pd.Timestamp(dates[0])
-        end = min(
-            pd.Timestamp(dates[1]) + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1),
-            last,
-        )
+        end = pd.Timestamp(dates[1]) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+        if pd.notna(last) and dates[1] == last.date():
+            end = max(end, last)
         return start, end, state[category_key]
 
     def _summarize(data, catalog, start, end, max_age_minutes, expected_interval_minutes=5, min_communication_pct=80):
@@ -6006,7 +6005,7 @@ elif tab_activa == "tanques":
             st.info("Sin niveles disponibles.")
 
     # 2. Capa de datos optimizada utilizando tus motores existentes
-    @st.cache_data(ttl=300, show_spinner=False)
+    @st.cache_data(ttl=60, show_spinner=False)
     def _cargar_datos_tanques_nativo(start_ts_ms, end_ts_ms):
         engine_telemetria = get_mysql_telemetria_engine()
         engine_scada = get_mysql_scada_engine()
@@ -6056,7 +6055,8 @@ elif tab_activa == "tanques":
             if df_readings.empty:
                 return pd.DataFrame(columns=["timestamp", "tank_id", "level_m"]), tanks
 
-            df_readings["timestamp"] = pd.to_datetime(df_readings["raw_time"], unit="ms", errors="coerce")
+            ts_utc = pd.to_datetime(df_readings["raw_time"], unit="ms", utc=True, errors="coerce")
+            df_readings["timestamp"] = ts_utc.dt.tz_convert(TIMEZONE).dt.tz_localize(None)
             df_readings["tank_id"] = df_readings["tag_name"].map(tag_to_tank)
 
             return df_readings[["timestamp", "tank_id", "level_m"]].dropna(subset=["tank_id"]), tanks
@@ -6067,12 +6067,13 @@ elif tab_activa == "tanques":
     # 3. Fragmento principal aislado para renderizado fluido
     @st.fragment
     def renderizar_pestana_tanques():
-        now = pd.Timestamp.now(tz=TIMEZONE).tz_localize(None)
-        cutoff = now.floor("5min")
+        now_local = pd.Timestamp.now(tz=TIMEZONE)
+        now_naive = now_local.tz_localize(None)
+        cutoff = now_naive.floor("5min")
         window_start = cutoff - pd.Timedelta(days=DEFAULT_LOAD_DAYS)
 
-        start_ts_ms = int(window_start.timestamp() * 1000)
-        end_ts_ms = int(cutoff.timestamp() * 1000)
+        start_ts_ms = int(window_start.tz_localize(TIMEZONE).tz_convert("UTC").timestamp() * 1000)
+        end_ts_ms = int((now_local + pd.Timedelta(hours=6)).tz_convert("UTC").timestamp() * 1000)
 
         with st.spinner("Cargando módulos de tanques..."):
             readings, tanks = _cargar_datos_tanques_nativo(start_ts_ms, end_ts_ms)
@@ -6097,7 +6098,10 @@ elif tab_activa == "tanques":
         if CATEGORY_COLUMN not in catalog.columns:
             catalog[CATEGORY_COLUMN] = "GENERAL"
 
-        period_filters = _render_filters(data, "tq_internal_tab", catalog.reset_index(), window_start, cutoff)
+        max_data_ts = data["timestamp"].max() if not data.empty else now_naive
+        available_end = max(now_naive, max_data_ts) if pd.notna(max_data_ts) else now_naive
+
+        period_filters = _render_filters(data, "tq_internal_tab", catalog.reset_index(), window_start, available_end)
         if period_filters is None:
             return
 
@@ -6117,7 +6121,7 @@ elif tab_activa == "tanques":
             min_communication_pct=MIN_COMMUNICATION_PCT,
         )
 
-        _render_summary(summary, end)
+        _render_summary(summary, available_end)
 
         st.markdown("### Detalle por tanque")
 
@@ -6132,14 +6136,14 @@ elif tab_activa == "tanques":
                             data=filtered.loc[filtered["tank_id"].eq(tank_id)],
                             tank=summary.loc[tank_id],
                             start=start,
-                            end=end,
+                            end=available_end,
                             gap_minutes=90,
                             key=f"tq_chart_tab_{tank_id}",
                         )
                     except Exception:
                         st.error(f"No fue posible mostrar el tanque {tank_id}.")
 
-    renderizar_pestana_tanques()
+    renderizar_pestana_tanques()    
     
 # ==============================================================================
 # PESTAÑA 4: SECTORES HIDRÁULICOS (CÓDIGO COMPLETO CON DISEÑO DINÁMICO CRUZADO)
