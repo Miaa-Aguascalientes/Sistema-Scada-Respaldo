@@ -3804,13 +3804,13 @@ with col_n3:
     """, unsafe_allow_html=True)
 
 with col_n4:
-    cls = "active" if tab_activa == "sectores" else ""
+    cls = "active" if tab_activa == "energetico" else ""
     st.markdown(f"""
         <div class="miaa-skew-bar" style="margin:0;">
-            <a href="{base_url}&nav=sectores" target="_self" class="skew-tab {cls}">
+            <a href="{base_url}&nav=energetico" target="_self" class="skew-tab {cls}">
                 <div class="skew-content">
-                    <img src="https://cdn-icons-png.flaticon.com/512/3105/3105785.png">
-                    <span>Sectores Hidráulicos</span>
+                    <img src="https://cdn-icons-png.flaticon.com/512/1055/1055685.png">
+                    <span>Análisis Energético</span>
                 </div>
             </a>
         </div>
