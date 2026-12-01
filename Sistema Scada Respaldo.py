@@ -6166,15 +6166,15 @@ def _desempaquetar_scada(lectura):
         return 0.0, fecha_str, False
 
 
-def _clasificar_separacion_corriente(sep_pct: float):
-    if sep_pct <= 5.0:
-        return "0% – 5% (Rojo)", "#FF0000"
-    elif sep_pct <= 15.0:
-        return "5% – 15% (Amarillo)", "#FFD700"
-    elif sep_pct <= 25.0:
-        return "15% – 25% (Naranja)", "#FF8C00"
+def _clasificar_desbalance(di_pct: float):
+    if di_pct <= 3.0:
+        return "0–3 % (Normal)", "Normal", "#00FF00"
+    elif di_pct <= 5.0:
+        return "3–5 % (Atención)", "Atención", "#FFD700"
+    elif di_pct <= 10.0:
+        return "5–10 % (Anomalía)", "Anomalía", "#FF8C00"
     else:
-        return "> 25% (Verde)", "#00FF00"
+        return "> 10 % (Crítico)", "Crítico", "#FF0000"
 
 
 def construir_analisis_corrientes_pozos():
@@ -6229,37 +6229,35 @@ def construir_analisis_corrientes_pozos():
         if not any((t1, t2, t3)):
             continue
 
-        a1, f1, ok1 = _desempaquetar_scada(mapa_scada.get(t1))
-        a2, f2, ok2 = _desempaquetar_scada(mapa_scada.get(t2))
-        a3, f3, ok3 = _desempaquetar_scada(mapa_scada.get(t3))
+        i1, f1, ok1 = _desempaquetar_scada(mapa_scada.get(t1))
+        i2, f2, ok2 = _desempaquetar_scada(mapa_scada.get(t2))
+        i3, f3, ok3 = _desempaquetar_scada(mapa_scada.get(t3))
 
-        # Filtrar pozos apagados: si no tienen lectura válida o sus tres líneas están en 0 A, se omiten
+        # Excluir pozos apagados (sin corriente activa en ninguna de las tres fases)
         if not (ok1 or ok2 or ok3):
             continue
-        if a1 <= 0.5 and a2 <= 0.5 and a3 <= 0.5:
+        if i1 <= 0.5 and i2 <= 0.5 and i3 <= 0.5:
             continue
 
-        fases = [a1, a2, a3]
-        promedio = sum(fases) / 3.0
-        max_a = max(fases)
-        min_a = min(fases)
-        diferencia_a = max_a - min_a
+        # A. Corriente promedio de las tres fases
+        i_prom = (i1 + i2 + i3) / 3.0
 
-        # Separación porcentual entre la línea más alta y la más baja respecto al promedio de las 3 fases
-        separacion_pct = (diferencia_a / promedio * 100.0) if promedio > 0 else 0.0
-        rango_txt, color_hex = _clasificar_separacion_corriente(separacion_pct)
-        diagnostico = "⚠️ Desbalance entre fases (≥ 5%)" if separacion_pct >= 5.0 else "✅ Fases balanceadas (< 5%)"
+        # B. Desbalance de corriente (%)
+        max_desv_abs = max(abs(i1 - i_prom), abs(i2 - i_prom), abs(i3 - i_prom))
+        di_pct = (max_desv_abs / i_prom) * 100.0 if i_prom > 0 else 0.0
+
+        rango_txt, interpretacion, color_hex = _clasificar_desbalance(di_pct)
         fecha_lectura = next((f for f in (f1, f2, f3) if f and f != "N/A"), "N/A")
 
         registros.append({
             "Pozo": str(nombre_pozo),
-            "A1 (Act)": round(a1, 2),
-            "A2 (Act)": round(a2, 2),
-            "A3 (Act)": round(a3, 2),
-            "Promedio (A)": round(promedio, 2),
-            "Dif. Máx-Mín (A)": round(diferencia_a, 2),
-            "Separación (%)": round(separacion_pct, 2),
-            "Diagnóstico": diagnostico,
+            "I1 (A)": round(i1, 2),
+            "I2 (A)": round(i2, 2),
+            "I3 (A)": round(i3, 2),
+            "I_prom (A)": round(i_prom, 2),
+            "Desv. Máx (A)": round(max_desv_abs, 2),
+            "D_I (%)": round(di_pct, 2),
+            "Interpretación": interpretacion,
             "Rango": rango_txt,
             "Última Lectura": fecha_lectura,
             "_color": color_hex,
@@ -6267,7 +6265,7 @@ def construir_analisis_corrientes_pozos():
 
     df_out = pd.DataFrame(registros)
     if not df_out.empty:
-        df_out = df_out.sort_values(by="Separación (%)", ascending=False).reset_index(drop=True)
+        df_out = df_out.sort_values(by="D_I (%)", ascending=False).reset_index(drop=True)
     return df_out, ""
 
 
@@ -6279,73 +6277,66 @@ df_energ, motivo_vacio = construir_analisis_corrientes_pozos()
 if df_energ.empty:
     st.warning(motivo_vacio or "No hay pozos encendidos con lecturas activas de corriente en este momento.")
 else:
-    total_encendidos = len(df_energ)
-    con_problema = int((df_energ["Separación (%)"] >= 5.0).sum())
-
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Pozos Encendidos", total_encendidos)
-    k2.metric("Rojo (0%–5%)", int((df_energ["Separación (%)"] <= 5.0).sum()))
-    k3.metric("Amarillo (5%–15%)", int(((df_energ["Separación (%)"] > 5.0) & (df_energ["Separación (%)"] <= 15.0)).sum()))
-    k4.metric("Naranja (15%–25%)", int(((df_energ["Separación (%)"] > 15.0) & (df_energ["Separación (%)"] <= 25.0)).sum()))
-    k5.metric("Verde (> 25%)", int((df_energ["Separación (%)"] > 25.0).sum()))
+    k1.metric("Pozos Encendidos", len(df_energ))
+    k2.metric("Normal (0–3%)", int((df_energ["D_I (%)"] <= 3.0).sum()))
+    k3.metric("Atención (3–5%)", int(((df_energ["D_I (%)"] > 3.0) & (df_energ["D_I (%)"] <= 5.0)).sum()))
+    k4.metric("Anomalía (5–10%)", int(((df_energ["D_I (%)"] > 5.0) & (df_energ["D_I (%)"] <= 10.0)).sum()))
+    k5.metric("Crítico (> 10%)", int((df_energ["D_I (%)"] > 10.0).sum()))
 
     opciones_rango = [
-        "0% – 5% (Rojo)",
-        "5% – 15% (Amarillo)",
-        "15% – 25% (Naranja)",
-        "> 25% (Verde)",
+        "0–3 % (Normal)",
+        "3–5 % (Atención)",
+        "5–10 % (Anomalía)",
+        "> 10 % (Crítico)",
     ]
-    seleccion_rango = st.multiselect("Filtrar por rango de separación entre líneas", opciones_rango, default=opciones_rango)
+    seleccion_rango = st.multiselect("Filtrar por clasificación de desbalance (D_I)", opciones_rango, default=opciones_rango)
     df_vista = df_energ[df_energ["Rango"].isin(seleccion_rango)].copy()
 
     mapa_colores_grafica = {
-        "0% – 5% (Rojo)": "#FF0000",
-        "5% – 15% (Amarillo)": "#FFD700",
-        "15% – 25% (Naranja)": "#FF8C00",
-        "> 25% (Verde)": "#00FF00",
+        "0–3 % (Normal)": "#00FF00",
+        "3–5 % (Atención)": "#FFD700",
+        "5–10 % (Anomalía)": "#FF8C00",
+        "> 10 % (Crítico)": "#FF0000",
     }
 
-    fig_corr = px.bar(
+    fig_di = px.bar(
         df_vista,
         x="Pozo",
-        y="Separación (%)",
+        y="D_I (%)",
         color="Rango",
         color_discrete_map=mapa_colores_grafica,
-        hover_data=["A1 (Act)", "A2 (Act)", "A3 (Act)", "Dif. Máx-Mín (A)", "Diagnóstico", "Última Lectura"],
-        title="Separación Porcentual entre Líneas de Corriente (Solo Pozos Encendidos)",
+        hover_data=["I1 (A)", "I2 (A)", "I3 (A)", "I_prom (A)", "Desv. Máx (A)", "Interpretación", "Última Lectura"],
+        title="Desbalance de Corriente D_I (%) por Pozo Encendido",
     )
-    fig_corr.add_hline(
-        y=5.0,
-        line_dash="dash",
-        line_color="#FF4C4C",
-        annotation_text="Umbral 5% (Despegue entre líneas)",
-        annotation_position="top right",
-    )
-    fig_corr.update_layout(
+    fig_di.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", annotation_text="3% Atención")
+    fig_di.add_hline(y=5.0, line_dash="dash", line_color="#FF8C00", annotation_text="5% Anomalía")
+    fig_di.add_hline(y=10.0, line_dash="solid", line_color="#FF0000", annotation_text="10% Crítico")
+    fig_di.update_layout(
         template="plotly_dark",
         paper_bgcolor="#000000",
         plot_bgcolor="#081421",
         xaxis_title="Pozo",
-        yaxis_title="Separación entre líneas (%)",
+        yaxis_title="Desbalance D_I (%)",
     )
-    st.plotly_chart(fig_corr, use_container_width=True)
+    st.plotly_chart(fig_di, use_container_width=True)
 
     def _pintar_rango(row):
         bg = row["_color"]
         return [
-            f"background-color: {bg}; color: #000000; font-weight: bold;" if col == "Rango" else f"color: {bg};"
+            f"background-color: {bg}; color: #000000; font-weight: bold;" if col in ("Rango", "Interpretación") else f"color: {bg};"
             for col in row.index
         ]
 
     cols_tabla = [
         "Pozo",
-        "A1 (Act)",
-        "A2 (Act)",
-        "A3 (Act)",
-        "Promedio (A)",
-        "Dif. Máx-Mín (A)",
-        "Separación (%)",
-        "Diagnóstico",
+        "I1 (A)",
+        "I2 (A)",
+        "I3 (A)",
+        "I_prom (A)",
+        "Desv. Máx (A)",
+        "D_I (%)",
+        "Interpretación",
         "Rango",
         "Última Lectura",
     ]
