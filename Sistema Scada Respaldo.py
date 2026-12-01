@@ -6146,7 +6146,7 @@ elif tab_activa == "tanques":
     renderizar_pestana_tanques()    
     
 # ==============================================================================
-# PESTAÑA 4: ANALISIS ENERGETICO (OPTIMIZADO PARA CARGA RAPIDA)
+# PESTAÑA 4: ANALISIS ENERGETICO (CORRIENTES L1/L2/L3 + VOLTAJES SIN DECIMALES)
 # ==============================================================================
 
 from datetime import datetime, timedelta
@@ -6196,13 +6196,15 @@ def _buscar_lectura_scada(mapa_scada: dict, idx_norm: dict, tag: str):
     return idx_norm.get(t) or idx_norm.get(t.upper())
 
 
-def _calcular_desbalance_3fases(v1: float, v2: float, v3: float):
+def _calcular_desbalance_3fases(v1: float, v2: float, v3: float, decimales: int = 2):
     prom = (v1 + v2 + v3) / 3.0
     if prom <= 0:
         return 0.0, 0.0, 0.0
     max_desv_abs = max(abs(v1 - prom), abs(v2 - prom), abs(v3 - prom))
     pct = (max_desv_abs / prom) * 100.0
-    return round(float(prom), 2), round(float(max_desv_abs), 2), round(float(pct), 2)
+    if decimales == 0:
+        return int(round(float(prom))), int(round(float(max_desv_abs))), round(float(pct), 2)
+    return round(float(prom), decimales), round(float(max_desv_abs), decimales), round(float(pct), 2)
 
 
 def _clasificar_desbalance_corriente(di_pct: float):
@@ -6275,7 +6277,14 @@ def _clasificar_tendencia_30d(di_actual: float, di_hace_30d):
     return "Estable", "#00E5FF"
 
 
-def _fase_mayor_desviacion(v1: float, v2: float, v3: float, prom: float, etiquetas=("L1", "L2", "L3")) -> str:
+def _fase_mayor_desviacion(
+    v1: float,
+    v2: float,
+    v3: float,
+    prom: float,
+    etiquetas=("L1", "L2", "L3"),
+    sin_decimales: bool = False,
+) -> str:
     e1, e2, e3 = etiquetas
     desv = {
         e1: abs(v1 - prom),
@@ -6285,7 +6294,9 @@ def _fase_mayor_desviacion(v1: float, v2: float, v3: float, prom: float, etiquet
     fase_max = max(desv, key=desv.get)
     vals = {e1: v1, e2: v2, e3: v3}
     sentido = "arriba" if vals[fase_max] >= prom else "abajo"
-    return f"{fase_max} ({vals[fase_max]:.2f}, {sentido})"
+    if sin_decimales:
+        return f"{fase_max} ({int(round(vals[fase_max]))} V, {sentido})"
+    return f"{fase_max} ({vals[fase_max]:.2f} A, {sentido})"
 
 
 def _obtener_engine_scada():
@@ -6352,7 +6363,6 @@ def _extraer_voltajes_pozo(info: dict) -> tuple[str, str, str]:
 
 @st.cache_data(ttl=1800)
 def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
-    """Consulta rápida de referencia cercana a hace 30 días (ventana 31 a 29 días atrás)."""
     if not tags_tuple:
         return pd.DataFrame()
 
@@ -6410,9 +6420,9 @@ def _cargar_serie_pozo_30d(
     t_v1: str = "",
     t_v2: str = "",
     t_v3: str = "",
-    freq_agrupacion: str = "15min",
+    freq_agrupacion: str = "30min",
 ) -> pd.DataFrame:
-    """Carga el histórico de 30 días agregado a 15min (rápido) para corrientes y voltajes."""
+    """Carga el histórico de 30 días de un pozo agregado a 30min (rápido) para corrientes y voltajes."""
     engine = _obtener_engine_scada()
     if not engine:
         return pd.DataFrame()
@@ -6496,16 +6506,16 @@ def _cargar_serie_pozo_30d(
         "L3 (A)": l3_s.round(2),
         "I_prom (A)": prom_i.round(2),
         "D_I (%)": di_s.round(2),
-        "V_L1 (V)": v1_s.round(2),
-        "V_L2 (V)": v2_s.round(2),
-        "V_L3 (V)": v3_s.round(2),
-        "V_prom (V)": prom_v.round(2),
+        "V_L1 (V)": v1_s.round(0).astype(int),
+        "V_L2 (V)": v2_s.round(0).astype(int),
+        "V_L3 (V)": v3_s.round(0).astype(int),
+        "V_prom (V)": prom_v.round(0).astype(int),
         "D_V (%)": dv_s.round(2),
     })
     return out.reset_index(drop=True)
 
 
-def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
+def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = False):
     fn_mapa = globals().get("cargar_mapa_pozos_desde_db")
     if not callable(fn_mapa):
         return pd.DataFrame(), {}, {}, "No se encontró `cargar_mapa_pozos_desde_db` en este punto del script."
@@ -6576,26 +6586,37 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
         i2, f2, ok2 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, t2))
         i3, f3, ok3 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, t3))
 
-        v1, fv1, okv1 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, tv1))
-        v2, fv2, okv2 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, tv2))
-        v3, fv3, okv3 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, tv3))
+        v1_raw, fv1, okv1 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, tv1))
+        v2_raw, fv2, okv2 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, tv2))
+        v3_raw, fv3, okv3 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, tv3))
 
         if not (ok1 or ok2 or ok3):
             continue
         if i1 <= 0.5 and i2 <= 0.5 and i3 <= 0.5:
             continue
 
-        i_prom, max_desv_i, di_actual = _calcular_desbalance_3fases(i1, i2, i3)
+        i_prom, max_desv_i, di_actual = _calcular_desbalance_3fases(i1, i2, i3, decimales=2)
         rango_txt, interpretacion, color_hex = _clasificar_desbalance_corriente(di_actual)
+
+        v1 = int(round(float(v1_raw)))
+        v2 = int(round(float(v2_raw)))
+        v3 = int(round(float(v3_raw)))
 
         tiene_voltaje = any((okv1, okv2, okv3))
         if tiene_voltaje:
             pozos_con_lectura_volt += 1
-            v_prom, max_desv_v, dv_actual = _calcular_desbalance_3fases(v1, v2, v3)
+            v_prom, max_desv_v, dv_actual = _calcular_desbalance_3fases(float(v1), float(v2), float(v3), decimales=0)
             _, estado_volt_txt, _ = _clasificar_desbalance_voltaje(dv_actual)
-            fase_critica_v = _fase_mayor_desviacion(v1, v2, v3, v_prom, etiquetas=("V_L1", "V_L2", "V_L3"))
+            fase_critica_v = _fase_mayor_desviacion(
+                float(v1),
+                float(v2),
+                float(v3),
+                float(v_prom),
+                etiquetas=("V_L1", "V_L2", "V_L3"),
+                sin_decimales=True,
+            )
         else:
-            v_prom, max_desv_v, dv_actual = 0.0, 0.0, 0.0
+            v_prom, max_desv_v, dv_actual = 0, 0, 0.0
             estado_volt_txt = "Sin lectura"
             fase_critica_v = "Sin voltaje"
 
@@ -6605,7 +6626,7 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
         )
 
         fecha_lectura = next((f for f in (f1, f2, f3, fv1, fv2, fv3) if f and f != "N/A"), "N/A")
-        fase_critica_i = _fase_mayor_desviacion(i1, i2, i3, i_prom, etiquetas=("L1", "L2", "L3"))
+        fase_critica_i = _fase_mayor_desviacion(i1, i2, i3, i_prom, etiquetas=("L1", "L2", "L3"), sin_decimales=False)
 
         def _val_30d(tag_str):
             if not tag_str:
@@ -6617,12 +6638,12 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
         r30_i1, r30_i2, r30_i3 = _val_30d(t1), _val_30d(t2), _val_30d(t3)
         di_30d = None
         if r30_i1 is not None and r30_i2 is not None and r30_i3 is not None:
-            _, _, di_30d = _calcular_desbalance_3fases(float(r30_i1), float(r30_i2), float(r30_i3))
+            _, _, di_30d = _calcular_desbalance_3fases(float(r30_i1), float(r30_i2), float(r30_i3), decimales=2)
 
         r30_v1, r30_v2, r30_v3 = _val_30d(tv1), _val_30d(tv2), _val_30d(tv3)
         dv_30d = None
         if r30_v1 is not None and r30_v2 is not None and r30_v3 is not None:
-            _, _, dv_30d = _calcular_desbalance_3fases(float(r30_v1), float(r30_v2), float(r30_v3))
+            _, _, dv_30d = _calcular_desbalance_3fases(float(r30_v1), float(r30_v2), float(r30_v3), decimales=0)
 
         tendencia_txt, _ = _clasificar_tendencia_30d(di_actual, di_30d) if incluir_ref_30d else ("Sin cargar", "#9E9E9E")
 
@@ -6642,11 +6663,11 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
                 "Desv. Máx I (A)": round(float(max_desv_i), 2),
                 "D_I (%)": round(float(di_actual), 2),
                 "D_I 30d (%)": round(float(di_30d), 2) if di_30d is not None else None,
-                "V_L1 (V)": round(float(v1), 2),
-                "V_L2 (V)": round(float(v2), 2),
-                "V_L3 (V)": round(float(v3), 2),
-                "V_prom (V)": round(float(v_prom), 2),
-                "Desv. Máx V (V)": round(float(max_desv_v), 2),
+                "V_L1 (V)": int(v1),
+                "V_L2 (V)": int(v2),
+                "V_L3 (V)": int(v3),
+                "V_prom (V)": int(v_prom),
+                "Desv. Máx V (V)": int(max_desv_v),
                 "D_V (%)": round(float(dv_actual), 2) if tiene_voltaje else None,
                 "D_V 30d (%)": round(float(dv_30d), 2) if dv_30d is not None else None,
                 "Estado Voltaje": estado_volt_txt,
@@ -6675,11 +6696,11 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
             "I3 (A)": round(float(i3), 2),
             "I_prom (A)": round(float(i_prom), 2),
             "Desv. Máx I (A)": round(float(max_desv_i), 2),
-            "V_L1 (V)": round(float(v1), 2) if tiene_voltaje else pd.NA,
-            "V_L2 (V)": round(float(v2), 2) if tiene_voltaje else pd.NA,
-            "V_L3 (V)": round(float(v3), 2) if tiene_voltaje else pd.NA,
-            "V_prom (V)": round(float(v_prom), 2) if tiene_voltaje else pd.NA,
-            "Desv. Máx V (V)": round(float(max_desv_v), 2) if tiene_voltaje else pd.NA,
+            "V_L1 (V)": int(v1) if tiene_voltaje else pd.NA,
+            "V_L2 (V)": int(v2) if tiene_voltaje else pd.NA,
+            "V_L3 (V)": int(v3) if tiene_voltaje else pd.NA,
+            "V_prom (V)": int(v_prom) if tiene_voltaje else pd.NA,
+            "Desv. Máx V (V)": int(max_desv_v) if tiene_voltaje else pd.NA,
             "Interpretación": interpretacion,
             "Rango": rango_txt,
             "Fase Mayor Desv. I": fase_critica_i,
@@ -6701,11 +6722,6 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
             "I3 (A)",
             "I_prom (A)",
             "Desv. Máx I (A)",
-            "V_L1 (V)",
-            "V_L2 (V)",
-            "V_L3 (V)",
-            "V_prom (V)",
-            "Desv. Máx V (V)",
         ]
         for c_num in cols_num_2d:
             if c_num in df_out.columns:
@@ -6722,19 +6738,11 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
 def render_pestana_energetico():
     st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
 
-    col_opt1, col_opt2 = st.columns([0.65, 0.35])
-    with col_opt1:
-        incluir_ref_30d = st.checkbox(
-            "Calcular comparativa y tendencia vs. hace 30 días (consulta histórica)",
-            value=False,
-            key="chk_ref_30d_energetico",
-        )
-    with col_opt2:
-        cargar_serie_30d = st.checkbox(
-            "Cargar gráfica histórica de 30 días del pozo elegido",
-            value=False,
-            key="chk_serie_30d_energetico",
-        )
+    incluir_ref_30d = st.checkbox(
+        "Calcular comparativa y tendencia vs. hace 30 días en tabla general",
+        value=False,
+        key="chk_ref_30d_energetico",
+    )
 
     df_energ, meta_pozos, diag_info, motivo_vacio = construir_analisis_corrientes_pozos(
         incluir_ref_30d=incluir_ref_30d
@@ -6808,7 +6816,7 @@ def render_pestana_energetico():
         ("V_prom Texto", "V_prom (V)"),
     ):
         df_vista[col_v_txt] = df_vista[col_v_num].apply(
-            lambda x: f"{float(x):.2f}" if pd.notna(x) else "N/A"
+            lambda x: f"{int(round(float(x)))}" if pd.notna(x) else "N/A"
         )
 
     mapa_colores_grafica = {
@@ -6913,7 +6921,7 @@ def render_pestana_energetico():
         "Fase Mayor Desv. V",
         "Última Lectura",
     ]
-    formato_2_decimales = {
+    formato_columnas = {
         "D_I (%)": "{:.2f}",
         "D_V (%)": "{:.2f}",
         "Hace 30 días D_I (%)": "{:.2f}",
@@ -6923,17 +6931,17 @@ def render_pestana_energetico():
         "I3 (A)": "{:.2f}",
         "I_prom (A)": "{:.2f}",
         "Desv. Máx I (A)": "{:.2f}",
-        "V_L1 (V)": "{:.2f}",
-        "V_L2 (V)": "{:.2f}",
-        "V_L3 (V)": "{:.2f}",
-        "V_prom (V)": "{:.2f}",
-        "Desv. Máx V (V)": "{:.2f}",
+        "V_L1 (V)": "{:.0f}",
+        "V_L2 (V)": "{:.0f}",
+        "V_L3 (V)": "{:.0f}",
+        "V_prom (V)": "{:.0f}",
+        "Desv. Máx V (V)": "{:.0f}",
     }
 
     st.dataframe(
         df_vista[cols_tabla + ["_color", "_color_diag"]]
         .style
-        .format(formato_2_decimales, na_rep="N/A")
+        .format(formato_columnas, na_rep="N/A")
         .apply(_pintar_filas, axis=1)
         .set_properties(**{"text-align": "center"}),
         column_config={"_color": None, "_color_diag": None},
@@ -6941,12 +6949,13 @@ def render_pestana_energetico():
         hide_index=True,
     )
 
+    # --- ANALISIS EN PARTICULAR DEL POZO SELECCIONADO (SIEMPRE VISIBLE) ---
     st.divider()
-    st.markdown("#### 🔍 Análisis Individual por Pozo (Corrientes y Voltajes)")
+    st.markdown("#### 🔍 Análisis en Particular del Pozo Seleccionado (Corrientes y Voltajes)")
 
     lista_pozos_sel = df_energ["Pozo"].tolist()
     pozo_elegido = st.selectbox(
-        "Selecciona un pozo para ver su comportamiento detallado",
+        "Selecciona un pozo para ver su análisis en particular",
         options=lista_pozos_sel,
         key="pozo_analisis_energetico_30d",
     )
@@ -6965,205 +6974,204 @@ def render_pestana_energetico():
         d4.metric("Corriente Promedio", f"{info_p['I_prom (A)']:.2f} A")
         d5.metric(
             "Voltaje Promedio",
-            f"{info_p['V_prom (V)']:.2f} V" if datos_p["tiene_voltaje"] else "N/A",
+            f"{int(round(info_p['V_prom (V)']))} V" if datos_p["tiene_voltaje"] else "N/A",
         )
 
         st.info(f"**Diagnóstico eléctrico:** {info_p['Detalle Diagnóstico']}")
         st.caption(
             f"**Corrientes actuales:** L1 = `{info_p['I1 (A)']:.2f} A` | L2 = `{info_p['I2 (A)']:.2f} A` | "
             f"L3 = `{info_p['I3 (A)']:.2f} A` ({info_p['Fase Mayor Desv. I']}) — "
-            f"**Voltajes actuales:** V_L1 = `{info_p['V_L1 (V)']:.2f} V` | V_L2 = `{info_p['V_L2 (V)']:.2f} V` | "
-            f"V_L3 = `{info_p['V_L3 (V)']:.2f} V` ({info_p['Fase Mayor Desv. V']}) — "
+            f"**Voltajes actuales:** V_L1 = `{int(round(info_p['V_L1 (V)']))} V` | V_L2 = `{int(round(info_p['V_L2 (V)']))} V` | "
+            f"V_L3 = `{int(round(info_p['V_L3 (V)']))} V` ({info_p['Fase Mayor Desv. V']}) — "
             f"**Tags I:** `{info_p['Tags I']}` | **Tags V:** `{info_p['Tags V']}` ({info_p['Última Lectura']})"
         )
 
-        if cargar_serie_30d:
-            df_hist_p = _cargar_serie_pozo_30d(
-                datos_p["t1"],
-                datos_p["t2"],
-                datos_p["t3"],
-                datos_p["tv1"],
-                datos_p["tv2"],
-                datos_p["tv3"],
-                freq_agrupacion="15min",
+        df_hist_p = _cargar_serie_pozo_30d(
+            datos_p["t1"],
+            datos_p["t2"],
+            datos_p["t3"],
+            datos_p["tv1"],
+            datos_p["tv2"],
+            datos_p["tv3"],
+            freq_agrupacion="30min",
+        )
+        if not df_hist_p.empty:
+            fig_det = make_subplots(
+                rows=4,
+                cols=1,
+                shared_xaxes=True,
+                vertical_spacing=0.07,
+                subplot_titles=(
+                    f"Corrientes por Fase (L1, L2, L3) — {pozo_elegido}",
+                    f"Voltajes por Fase (voltaje_L1, voltaje_L2, voltaje_L3) — {pozo_elegido}",
+                    "Evolución del Desbalance de Corriente D_I (%) — Últimos 30 Días",
+                    "Evolución del Desbalance de Voltaje D_V (%) — Últimos 30 Días",
+                ),
+                row_heights=[0.26, 0.26, 0.24, 0.24],
             )
-            if not df_hist_p.empty:
-                fig_det = make_subplots(
-                    rows=4,
-                    cols=1,
-                    shared_xaxes=True,
-                    vertical_spacing=0.07,
-                    subplot_titles=(
-                        f"Corrientes por Fase (L1, L2, L3) — {pozo_elegido}",
-                        f"Voltajes por Fase (voltaje_L1, voltaje_L2, voltaje_L3) — {pozo_elegido}",
-                        "Evolución del Desbalance de Corriente D_I (%) — Últimos 30 Días",
-                        "Evolución del Desbalance de Voltaje D_V (%) — Últimos 30 Días",
-                    ),
-                    row_heights=[0.26, 0.26, 0.24, 0.24],
-                )
 
-                fig_det.add_trace(
-                    go.Scatter(
-                        x=df_hist_p["fecha"],
-                        y=df_hist_p["L1 (A)"],
-                        mode="lines",
-                        name="L1 (A)",
-                        line=dict(color="#00E5FF", width=2),
-                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L1: <b>%{y:.2f} A</b><extra></extra>",
-                    ),
-                    row=1,
-                    col=1,
-                )
-                fig_det.add_trace(
-                    go.Scatter(
-                        x=df_hist_p["fecha"],
-                        y=df_hist_p["L2 (A)"],
-                        mode="lines",
-                        name="L2 (A)",
-                        line=dict(color="#FFD700", width=2),
-                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L2: <b>%{y:.2f} A</b><extra></extra>",
-                    ),
-                    row=1,
-                    col=1,
-                )
-                fig_det.add_trace(
-                    go.Scatter(
-                        x=df_hist_p["fecha"],
-                        y=df_hist_p["L3 (A)"],
-                        mode="lines",
-                        name="L3 (A)",
-                        line=dict(color="#FF8C00", width=2),
-                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L3: <b>%{y:.2f} A</b><extra></extra>",
-                    ),
-                    row=1,
-                    col=1,
-                )
+            fig_det.add_trace(
+                go.Scatter(
+                    x=df_hist_p["fecha"],
+                    y=df_hist_p["L1 (A)"],
+                    mode="lines",
+                    name="L1 (A)",
+                    line=dict(color="#00E5FF", width=2),
+                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L1: <b>%{y:.2f} A</b><extra></extra>",
+                ),
+                row=1,
+                col=1,
+            )
+            fig_det.add_trace(
+                go.Scatter(
+                    x=df_hist_p["fecha"],
+                    y=df_hist_p["L2 (A)"],
+                    mode="lines",
+                    name="L2 (A)",
+                    line=dict(color="#FFD700", width=2),
+                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L2: <b>%{y:.2f} A</b><extra></extra>",
+                ),
+                row=1,
+                col=1,
+            )
+            fig_det.add_trace(
+                go.Scatter(
+                    x=df_hist_p["fecha"],
+                    y=df_hist_p["L3 (A)"],
+                    mode="lines",
+                    name="L3 (A)",
+                    line=dict(color="#FF8C00", width=2),
+                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L3: <b>%{y:.2f} A</b><extra></extra>",
+                ),
+                row=1,
+                col=1,
+            )
 
-                fig_det.add_trace(
-                    go.Scatter(
-                        x=df_hist_p["fecha"],
-                        y=df_hist_p["V_L1 (V)"],
-                        mode="lines",
-                        name="V_L1 (V)",
-                        line=dict(color="#00FF00", width=2),
-                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L1: <b>%{y:.2f} V</b><extra></extra>",
-                    ),
-                    row=2,
-                    col=1,
-                )
-                fig_det.add_trace(
-                    go.Scatter(
-                        x=df_hist_p["fecha"],
-                        y=df_hist_p["V_L2 (V)"],
-                        mode="lines",
-                        name="V_L2 (V)",
-                        line=dict(color="#00D4FF", width=2),
-                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L2: <b>%{y:.2f} V</b><extra></extra>",
-                    ),
-                    row=2,
-                    col=1,
-                )
-                fig_det.add_trace(
-                    go.Scatter(
-                        x=df_hist_p["fecha"],
-                        y=df_hist_p["V_L3 (V)"],
-                        mode="lines",
-                        name="V_L3 (V)",
-                        line=dict(color="#FF00FF", width=2),
-                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L3: <b>%{y:.2f} V</b><extra></extra>",
-                    ),
-                    row=2,
-                    col=1,
-                )
+            fig_det.add_trace(
+                go.Scatter(
+                    x=df_hist_p["fecha"],
+                    y=df_hist_p["V_L1 (V)"],
+                    mode="lines",
+                    name="V_L1 (V)",
+                    line=dict(color="#00FF00", width=2),
+                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L1: <b>%{y:.0f} V</b><extra></extra>",
+                ),
+                row=2,
+                col=1,
+            )
+            fig_det.add_trace(
+                go.Scatter(
+                    x=df_hist_p["fecha"],
+                    y=df_hist_p["V_L2 (V)"],
+                    mode="lines",
+                    name="V_L2 (V)",
+                    line=dict(color="#00D4FF", width=2),
+                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L2: <b>%{y:.0f} V</b><extra></extra>",
+                ),
+                row=2,
+                col=1,
+            )
+            fig_det.add_trace(
+                go.Scatter(
+                    x=df_hist_p["fecha"],
+                    y=df_hist_p["V_L3 (V)"],
+                    mode="lines",
+                    name="V_L3 (V)",
+                    line=dict(color="#FF00FF", width=2),
+                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L3: <b>%{y:.0f} V</b><extra></extra>",
+                ),
+                row=2,
+                col=1,
+            )
 
-                fig_det.add_trace(
-                    go.Scatter(
-                        x=df_hist_p["fecha"],
-                        y=df_hist_p["D_I (%)"],
-                        mode="lines",
-                        name="D_I (%)",
-                        line=dict(color="#FF4C4C", width=2.2),
-                        fill="tozeroy",
-                        fillcolor="rgba(255, 76, 76, 0.14)",
-                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>D_I: <b>%{y:.2f}%</b><extra></extra>",
-                    ),
-                    row=3,
-                    col=1,
-                )
-                fig_det.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", row=3, col=1)
-                fig_det.add_hline(y=5.0, line_dash="dash", line_color="#FF8C00", row=3, col=1)
-                fig_det.add_hline(y=10.0, line_dash="solid", line_color="#FF0000", row=3, col=1)
+            fig_det.add_trace(
+                go.Scatter(
+                    x=df_hist_p["fecha"],
+                    y=df_hist_p["D_I (%)"],
+                    mode="lines",
+                    name="D_I (%)",
+                    line=dict(color="#FF4C4C", width=2.2),
+                    fill="tozeroy",
+                    fillcolor="rgba(255, 76, 76, 0.14)",
+                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>D_I: <b>%{y:.2f}%</b><extra></extra>",
+                ),
+                row=3,
+                col=1,
+            )
+            fig_det.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", row=3, col=1)
+            fig_det.add_hline(y=5.0, line_dash="dash", line_color="#FF8C00", row=3, col=1)
+            fig_det.add_hline(y=10.0, line_dash="solid", line_color="#FF0000", row=3, col=1)
 
-                fig_det.add_trace(
-                    go.Scatter(
-                        x=df_hist_p["fecha"],
-                        y=df_hist_p["D_V (%)"],
-                        mode="lines",
-                        name="D_V (%)",
-                        line=dict(color="#FFD700", width=2.2),
-                        fill="tozeroy",
-                        fillcolor="rgba(255, 215, 0, 0.14)",
-                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>D_V: <b>%{y:.2f}%</b><extra></extra>",
-                    ),
-                    row=4,
-                    col=1,
-                )
-                fig_det.add_hline(y=1.0, line_dash="dash", line_color="#FF4C4C", row=4, col=1)
+            fig_det.add_trace(
+                go.Scatter(
+                    x=df_hist_p["fecha"],
+                    y=df_hist_p["D_V (%)"],
+                    mode="lines",
+                    name="D_V (%)",
+                    line=dict(color="#FFD700", width=2.2),
+                    fill="tozeroy",
+                    fillcolor="rgba(255, 215, 0, 0.14)",
+                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>D_V: <b>%{y:.2f}%</b><extra></extra>",
+                ),
+                row=4,
+                col=1,
+            )
+            fig_det.add_hline(y=1.0, line_dash="dash", line_color="#FF4C4C", row=4, col=1)
 
-                fig_det.update_layout(
-                    template="plotly_dark",
-                    paper_bgcolor="#000000",
-                    plot_bgcolor="#081421",
-                    height=860,
-                    hovermode="x unified",
-                    legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
-                )
-                fig_det.update_yaxes(title_text="Corriente (A)", row=1, col=1)
-                fig_det.update_yaxes(title_text="Voltaje (V)", row=2, col=1)
-                fig_det.update_yaxes(title_text="D_I (%)", row=3, col=1)
-                fig_det.update_yaxes(title_text="D_V (%)", row=4, col=1)
-                fig_det.update_xaxes(title_text="Fecha / Hora", row=4, col=1)
+            fig_det.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="#000000",
+                plot_bgcolor="#081421",
+                height=860,
+                hovermode="x unified",
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
+            )
+            fig_det.update_yaxes(title_text="Corriente (A)", row=1, col=1)
+            fig_det.update_yaxes(title_text="Voltaje (V)", row=2, col=1)
+            fig_det.update_yaxes(title_text="D_I (%)", row=3, col=1)
+            fig_det.update_yaxes(title_text="D_V (%)", row=4, col=1)
+            fig_det.update_xaxes(title_text="Fecha / Hora", row=4, col=1)
 
-                st.plotly_chart(fig_det, use_container_width=True)
+            st.plotly_chart(fig_det, use_container_width=True)
 
-                df_tabla_hist = df_hist_p.sort_values("fecha", ascending=False).copy()
-                df_tabla_hist["Fecha / Hora"] = df_tabla_hist["fecha"].apply(
-                    lambda t: t.strftime("%d/%m/%Y %H:%M") if pd.notnull(t) else "N/A"
-                )
-                cols_hist_ver = [
-                    "Fecha / Hora",
-                    "L1 (A)",
-                    "L2 (A)",
-                    "L3 (A)",
-                    "I_prom (A)",
-                    "D_I (%)",
-                    "V_L1 (V)",
-                    "V_L2 (V)",
-                    "V_L3 (V)",
-                    "V_prom (V)",
-                    "D_V (%)",
-                ]
-                st.dataframe(
-                    df_tabla_hist[cols_hist_ver]
-                    .style
-                    .format({
-                        "L1 (A)": "{:.2f}",
-                        "L2 (A)": "{:.2f}",
-                        "L3 (A)": "{:.2f}",
-                        "I_prom (A)": "{:.2f}",
-                        "D_I (%)": "{:.2f}",
-                        "V_L1 (V)": "{:.2f}",
-                        "V_L2 (V)": "{:.2f}",
-                        "V_L3 (V)": "{:.2f}",
-                        "V_prom (V)": "{:.2f}",
-                        "D_V (%)": "{:.2f}",
-                    })
-                    .set_properties(**{"text-align": "center"}),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-            else:
-                st.info(f"No se encontraron registros históricos en `vfitagnumhistory` para los tags de `{pozo_elegido}`.")
+            df_tabla_hist = df_hist_p.sort_values("fecha", ascending=False).copy()
+            df_tabla_hist["Fecha / Hora"] = df_tabla_hist["fecha"].apply(
+                lambda t: t.strftime("%d/%m/%Y %H:%M") if pd.notnull(t) else "N/A"
+            )
+            cols_hist_ver = [
+                "Fecha / Hora",
+                "L1 (A)",
+                "L2 (A)",
+                "L3 (A)",
+                "I_prom (A)",
+                "D_I (%)",
+                "V_L1 (V)",
+                "V_L2 (V)",
+                "V_L3 (V)",
+                "V_prom (V)",
+                "D_V (%)",
+            ]
+            st.dataframe(
+                df_tabla_hist[cols_hist_ver]
+                .style
+                .format({
+                    "L1 (A)": "{:.2f}",
+                    "L2 (A)": "{:.2f}",
+                    "L3 (A)": "{:.2f}",
+                    "I_prom (A)": "{:.2f}",
+                    "D_I (%)": "{:.2f}",
+                    "V_L1 (V)": "{:.0f}",
+                    "V_L2 (V)": "{:.0f}",
+                    "V_L3 (V)": "{:.0f}",
+                    "V_prom (V)": "{:.0f}",
+                    "D_V (%)": "{:.2f}",
+                })
+                .set_properties(**{"text-align": "center"}),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info(f"No se encontraron registros históricos en `vfitagnumhistory` para los tags de `{pozo_elegido}`.")
 
 
 if tab_activa == "energetico":
