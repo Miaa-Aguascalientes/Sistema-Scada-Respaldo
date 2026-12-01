@@ -6177,6 +6177,18 @@ def _clasificar_desbalance(di_pct: float):
         return "> 10 % (Crítico)", "Crítico", "#FF0000"
 
 
+def _fase_mayor_desviacion(i1: float, i2: float, i3: float, i_prom: float) -> str:
+    desv = {
+        "L1": abs(i1 - i_prom),
+        "L2": abs(i2 - i_prom),
+        "L3": abs(i3 - i_prom),
+    }
+    fase_max = max(desv, key=desv.get)
+    vals = {"L1": i1, "L2": i2, "L3": i3}
+    sentido = "arriba" if vals[fase_max] >= i_prom else "abajo"
+    return f"{fase_max} ({vals[fase_max]:.2f} A, por {sentido} del prom.)"
+
+
 def construir_analisis_corrientes_pozos():
     fn_mapa = globals().get("cargar_mapa_pozos_desde_db")
     if not callable(fn_mapa):
@@ -6244,6 +6256,7 @@ def construir_analisis_corrientes_pozos():
 
         rango_txt, interpretacion, color_hex = _clasificar_desbalance(di_pct)
         fecha_lectura = next((f for f in (f1, f2, f3) if f and f != "N/A"), "N/A")
+        fase_critica = _fase_mayor_desviacion(i1, i2, i3, i_prom)
 
         registros.append({
             "Pozo": str(nombre_pozo),
@@ -6255,6 +6268,7 @@ def construir_analisis_corrientes_pozos():
             "D_I (%)": round(float(di_pct), 2),
             "Interpretación": interpretacion,
             "Rango": rango_txt,
+            "Fase Mayor Desv.": fase_critica,
             "Última Lectura": fecha_lectura,
             "_color": color_hex,
         })
@@ -6283,14 +6297,25 @@ else:
     k4.metric("Anomalía (5–10%)", int(((df_energ["D_I (%)"] > 5.0) & (df_energ["D_I (%)"] <= 10.0)).sum()))
     k5.metric("Crítico (> 10%)", int((df_energ["D_I (%)"] > 10.0).sum()))
 
+    c_fil1, c_fil2 = st.columns([0.75, 0.25])
     opciones_rango = [
         "0–3 % (Normal)",
         "3–5 % (Atención)",
         "5–10 % (Anomalía)",
         "> 10 % (Crítico)",
     ]
-    seleccion_rango = st.multiselect("Filtrar por clasificación de desbalance (D_I)", opciones_rango, default=opciones_rango)
+    with c_fil1:
+        seleccion_rango = st.multiselect(
+            "Filtrar por clasificación de desbalance (D_I)",
+            opciones_rango,
+            default=opciones_rango,
+        )
+    with c_fil2:
+        solo_con_desbalance = st.toggle("Solo D_I > 3 %", value=False)
+
     df_vista = df_energ[df_energ["Rango"].isin(seleccion_rango)].copy()
+    if solo_con_desbalance:
+        df_vista = df_vista[df_vista["D_I (%)"] > 3.0].copy()
 
     mapa_colores_grafica = {
         "0–3 % (Normal)": "#00FF00",
@@ -6305,29 +6330,50 @@ else:
         y="D_I (%)",
         color="Rango",
         color_discrete_map=mapa_colores_grafica,
-        hover_data={
-            "I1 (A)": ":.2f",
-            "I2 (A)": ":.2f",
-            "I3 (A)": ":.2f",
-            "I_prom (A)": ":.2f",
-            "Desv. Máx (A)": ":.2f",
-            "D_I (%)": ":.2f",
-            "Interpretación": True,
-            "Última Lectura": True,
-        },
+        custom_data=[
+            "I1 (A)",
+            "I2 (A)",
+            "I3 (A)",
+            "I_prom (A)",
+            "Desv. Máx (A)",
+            "Interpretación",
+            "Fase Mayor Desv.",
+            "Última Lectura",
+        ],
         title="Desbalance de Corriente D_I (%) por Pozo Encendido",
     )
     fig_di.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", annotation_text="3% Atención")
     fig_di.add_hline(y=5.0, line_dash="dash", line_color="#FF8C00", annotation_text="5% Anomalía")
     fig_di.add_hline(y=10.0, line_dash="solid", line_color="#FF0000", annotation_text="10% Crítico")
+
+    fig_di.update_traces(
+        hovertemplate=(
+            "<b>Pozo: %{x}</b><br>"
+            "<b>Desbalance (D_I): %{y:.2f}%</b> — %{customdata[5]}<br>"
+            "──────────────────────────<br>"
+            "L1: <b>%{customdata[0]:.2f} A</b> | L2: <b>%{customdata[1]:.2f} A</b> | L3: <b>%{customdata[2]:.2f} A</b><br>"
+            "Promedio (I_prom): <b>%{customdata[3]:.2f} A</b><br>"
+            "Desviación Máx: <b>%{customdata[4]:.2f} A</b><br>"
+            "Fase más cargada/desviada: %{customdata[6]}<br>"
+            "Última lectura: %{customdata[7]}"
+            "<extra></extra>"
+        )
+    )
     fig_di.update_layout(
         template="plotly_dark",
         paper_bgcolor="#000000",
         plot_bgcolor="#081421",
         xaxis_title="Pozo",
         yaxis_title="Desbalance D_I (%)",
+        hovermode="closest",
+        dragmode="zoom",
+        hoverlabel=dict(
+            bgcolor="#0b1a29",
+            bordercolor="#00d4ff",
+            font=dict(color="#ffffff", size=12),
+        ),
+        xaxis=dict(tickangle=-45),
     )
-    fig_di.update_traces(hovertemplate="%{y:.2f}%<extra></extra>")
     st.plotly_chart(fig_di, use_container_width=True)
 
     def _pintar_rango(row):
@@ -6347,6 +6393,7 @@ else:
         "D_I (%)",
         "Interpretación",
         "Rango",
+        "Fase Mayor Desv.",
         "Última Lectura",
     ]
     formato_2_decimales = {
