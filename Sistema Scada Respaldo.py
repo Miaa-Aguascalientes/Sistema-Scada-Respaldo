@@ -6197,19 +6197,14 @@ def _clasificar_tendencia_30d(di_actual: float, di_hace_30d):
     prev_v = float(di_hace_30d)
     delta = actual_v - prev_v
 
-    # Anomalía persistente: ambos en zona de anomalía/crítico (> 5%) y sin mejora significativa
     if actual_v > 5.0 and prev_v > 5.0 and abs(delta) <= 2.5:
         return "Anomalía persistente", "#FF8C00"
-    # Deterioro reciente: estaba normal/bajo (<= 5%) y subió al menos +2.5% a zona > 5%
     if prev_v <= 5.0 and actual_v > 5.0 and delta >= 2.5:
         return "Deterioro reciente", "#FF4C4C"
-    # Empeorando: subió al menos +1.5 puntos porcentuales
     if delta >= 1.5:
         return "Empeorando", "#FF0000"
-    # Estable: variación contenida dentro de ±1.5 puntos porcentuales
     if abs(delta) <= 1.5:
         return "Estable", "#00FF00"
-    # Mejorando (si bajó más de 1.5 puntos sin quedar en anomalía persistente)
     return "Estable", "#00E5FF"
 
 
@@ -6225,50 +6220,53 @@ def _fase_mayor_desviacion(i1: float, i2: float, i3: float, i_prom: float) -> st
     return f"{fase_max} ({vals[fase_max]:.2f} A, {sentido})"
 
 
+def obtener_historia_tag_dias(tag_name: str, dias: int = 30) -> pd.DataFrame:
+    """Consulta histórica de un tag en vfitagnumhistory siguiendo el patrón de INTERVAL N DAY."""
+    fn_engine = globals().get("get_mysql_scada_engine")
+    engine = fn_engine() if callable(fn_engine) else globals().get("ENGINE_SCADA")
+    if not engine or not tag_name:
+        return pd.DataFrame()
+    try:
+        tag_limpio = str(tag_name).replace("'", "''").strip()
+        dias_int = int(dias)
+        query = f"""
+            SELECT h.FECHA, h.VALUE
+            FROM vfitagnumhistory h
+            JOIN VfiTagRef r ON h.GATEID = r.GATEID
+            WHERE r.NAME = '{tag_limpio}'
+              AND h.FECHA >= DATE_SUB(NOW(), INTERVAL {dias_int} DAY)
+            ORDER BY h.FECHA ASC
+        """
+        df = pd.read_sql(query, engine)
+        if df.empty:
+            return pd.DataFrame()
+        df["FECHA"] = pd.to_datetime(df["FECHA"], errors="coerce")
+        df["VALUE"] = pd.to_numeric(df["VALUE"], errors="coerce")
+        return df.dropna(subset=["FECHA", "VALUE"]).sort_values("FECHA").reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame()
+
+
 @st.cache_data(ttl=900)
-def _cargar_historico_scada_30d(tags_tuple: tuple) -> pd.DataFrame:
-    """Consulta VfiTagNumHistory de los últimos 35 días para los tags indicados."""
+def _cargar_historico_fases_30d(tags_tuple: tuple, dias: int = 30) -> pd.DataFrame:
+    """Obtiene el histórico de cada tag usando obtener_historia_tag_dias y lo consolida."""
     if not tags_tuple:
         return pd.DataFrame()
 
-    fn_engine = globals().get("get_mysql_scada_engine")
-    engine = fn_engine() if callable(fn_engine) else globals().get("ENGINE_SCADA")
-    if engine is None:
+    frames = []
+    for tag in dict.fromkeys(tags_tuple):
+        df_t = obtener_historia_tag_dias(tag, dias=dias)
+        if not df_t.empty:
+            df_t = df_t.rename(columns={"FECHA": "fecha", "VALUE": "valor"})
+            df_t["tag"] = str(tag)
+            frames.append(df_t[["tag", "fecha", "valor"]])
+
+    if not frames:
         return pd.DataFrame()
-
-    fecha_desde = (datetime.now() - timedelta(days=35)).strftime("%Y-%m-%d %H:%M:%S")
-    dfs = []
-    tags_lista = list(tags_tuple)
-
-    for i in range(0, len(tags_lista), 80):
-        lote = tags_lista[i:i + 80]
-        tags_sql = "', '".join(lote)
-        query = f"""
-            SELECT r.NAME AS tag, h.VALUE AS valor, h.FECHA AS fecha
-            FROM VfiTagNumHistory h
-            JOIN VfiTagRef r ON h.GATEID = r.GATEID
-            WHERE r.NAME IN ('{tags_sql}')
-              AND h.FECHA >= '{fecha_desde}'
-            ORDER BY h.FECHA ASC
-        """
-        try:
-            df_lote = pd.read_sql(query, engine)
-            if not df_lote.empty:
-                df_lote["fecha"] = pd.to_datetime(df_lote["fecha"], errors="coerce")
-                df_lote["valor"] = pd.to_numeric(df_lote["valor"], errors="coerce")
-                df_lote = df_lote.dropna(subset=["fecha", "valor"])
-                dfs.append(df_lote)
-        except Exception:
-            continue
-
-    if not dfs:
-        return pd.DataFrame()
-
-    return pd.concat(dfs, ignore_index=True)
+    return pd.concat(frames, ignore_index=True)
 
 
 def _obtener_di_cercano_a_fecha(df_hist_pozo: pd.DataFrame, target_dt: datetime, tolerancia_dias: int = 5):
-    """Calcula D_I (%) usando la lectura histórica más cercana a target_dt dentro de la tolerancia."""
     if df_hist_pozo.empty:
         return None
 
@@ -6278,7 +6276,6 @@ def _obtener_di_cercano_a_fecha(df_hist_pozo: pd.DataFrame, target_dt: datetime,
     if df_cerca.empty:
         return None
 
-    # Agrupa por marca de tiempo más cercana para obtener L1, L2 y L3 del mismo instante
     ts_mas_cercano = df_cerca.sort_values("diff_abs").iloc[0]["fecha"]
     ventana = df_tmp[(df_tmp["fecha"] - ts_mas_cercano).abs() <= timedelta(hours=2)]
 
@@ -6298,15 +6295,15 @@ def _obtener_di_cercano_a_fecha(df_hist_pozo: pd.DataFrame, target_dt: datetime,
 def construir_analisis_corrientes_pozos():
     fn_mapa = globals().get("cargar_mapa_pozos_desde_db")
     if not callable(fn_mapa):
-        return pd.DataFrame(), pd.DataFrame(), "No se encontró `cargar_mapa_pozos_desde_db` en este punto del script."
+        return pd.DataFrame(), {}, "No se encontró `cargar_mapa_pozos_desde_db` en este punto del script."
 
     mapa_pozos = fn_mapa()
     if not isinstance(mapa_pozos, dict) or not mapa_pozos:
-        return pd.DataFrame(), pd.DataFrame(), "`cargar_mapa_pozos_desde_db()` no devolvió pozos."
+        return pd.DataFrame(), {}, "`cargar_mapa_pozos_desde_db()` no devolvió pozos."
 
     fn_scada = globals().get("cargar_datos_scada")
     if not callable(fn_scada):
-        return pd.DataFrame(), pd.DataFrame(), "No se encontró `cargar_datos_scada` en este punto del script."
+        return pd.DataFrame(), {}, "No se encontró `cargar_datos_scada` en este punto del script."
 
     tags_pozo = {}
     tags_todos = []
@@ -6327,7 +6324,7 @@ def construir_analisis_corrientes_pozos():
 
     tags_unicos = list(dict.fromkeys(tags_todos))
     if not tags_unicos:
-        return pd.DataFrame(), pd.DataFrame(), "No hay tags de corriente en `amperajes_l`."
+        return pd.DataFrame(), {}, "No hay tags de corriente en `amperajes_l`."
 
     mapa_scada = {}
     for i in range(0, len(tags_unicos), 100):
@@ -6337,9 +6334,9 @@ def construir_analisis_corrientes_pozos():
             mapa_scada.update(res_lote)
 
     if not mapa_scada:
-        return pd.DataFrame(), pd.DataFrame(), "`cargar_datos_scada` no devolvió lecturas."
+        return pd.DataFrame(), {}, "`cargar_datos_scada` no devolvió lecturas."
 
-    df_hist = _cargar_historico_scada_30d(tuple(tags_unicos))
+    df_hist = _cargar_historico_fases_30d(tuple(tags_unicos), dias=30)
     fecha_hace_30d = datetime.now() - timedelta(days=30)
 
     registros = []
@@ -6361,7 +6358,6 @@ def construir_analisis_corrientes_pozos():
         fecha_lectura = next((f for f in (f1, f2, f3) if f and f != "N/A"), "N/A")
         fase_critica = _fase_mayor_desviacion(i1, i2, i3, i_prom)
 
-        # Histórico de este pozo en VfiTagNumHistory
         df_h_p = pd.DataFrame()
         di_30d = None
         if not df_hist.empty:
@@ -6437,17 +6433,16 @@ def construir_analisis_corrientes_pozos():
                 df_out[c_num] = pd.to_numeric(df_out[c_num], errors="coerce").round(2)
         df_out = df_out.sort_values(by="D_I (%)", ascending=False).reset_index(drop=True)
 
-    return df_out, pd.DataFrame(), "" if not series_pozos else series_pozos
+    return df_out, series_pozos, ""
 
 
 # --- PESTAÑA 4: ANÁLISIS ENERGÉTICO DE CORRIENTES DE POZOS ---
 st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos Encendidos (L1 / L2 / L3)")
 
-df_energ, _, datos_por_pozo = construir_analisis_corrientes_pozos()
+df_energ, datos_por_pozo, motivo_vacio = construir_analisis_corrientes_pozos()
 
-if df_energ.empty or not isinstance(datos_por_pozo, dict) or not datos_por_pozo:
-    motivo = datos_por_pozo if isinstance(datos_por_pozo, str) and datos_por_pozo else "No hay pozos encendidos con lecturas activas de corriente en este momento."
-    st.warning(motivo)
+if df_energ.empty or not datos_por_pozo:
+    st.warning(motivo_vacio or "No hay pozos encendidos con lecturas activas de corriente en este momento.")
 else:
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Pozos Encendidos", len(df_energ))
@@ -6584,7 +6579,7 @@ else:
         hide_index=True,
     )
 
-    # --- DETALLE E HISTÓRICO INDIVIDUAL POR POZO (VfiTagNumHistory) ---
+    # --- DETALLE E HISTÓRICO INDIVIDUAL POR POZO (vfitagnumhistory) ---
     st.divider()
     st.markdown("#### 🔍 Análisis Individual e Histórico (30 Días) por Pozo")
 
@@ -6709,4 +6704,4 @@ else:
                 hide_index=True,
             )
         else:
-            st.info(f"No se encontraron registros históricos en `VfiTagNumHistory` para los tags de `{pozo_elegido}`.")
+            st.info(f"No se encontraron registros históricos en `vfitagnumhistory` para los tags de `{pozo_elegido}`.")
