@@ -6601,7 +6601,6 @@ def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, sec: dict, ba
         doc.build(story)
         return buf.getvalue()
     except Exception:
-        # PDF válido y legible en varias líneas si reportlab no está disponible
         texto_plano = (
             f"MONITOREO ELECTROMECANICO - {sec['condicion_badge']}\n"
             f"POZO {pozo_nombre} ({sec['periodo_txt']})\n"
@@ -7066,6 +7065,18 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
     return df_out, meta_pozos, diag_info, ""
 
 
+def _render_barra_fase(etiqueta: str, valor_a: float, max_a: float, es_critica: bool):
+    pct = max(0.0, min(100.0, (float(valor_a) / max(float(max_a), 1.0)) * 100.0))
+    color_barra = "#EF4444" if es_critica else "#22C55E"
+    html_barra = (
+        f'<div style="display:flex;justify-content:space-between;font-size:13px;font-weight:700;margin-bottom:4px;">'
+        f'<span>{etiqueta}</span><span>{valor_a:.2f} A</span></div>'
+        f'<div style="width:100%;height:8px;background:#1E293B;border-radius:999px;overflow:hidden;margin-bottom:10px;">'
+        f'<div style="width:{pct:.1f}%;height:100%;background:{color_barra};border-radius:999px;"></div></div>'
+    )
+    st.markdown(html_barra, unsafe_allow_html=True)
+
+
 def render_pestana_energetico():
     st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
 
@@ -7483,103 +7494,82 @@ def render_pestana_energetico():
 
             st.plotly_chart(fig_det, use_container_width=True)
 
-        # --- INFORME EJECUTIVO EN LUGAR DE LA TABLA ---
+        # --- INFORME EJECUTIVO EN PANTALLA ---
         sec = _construir_secciones_informe(pozo_elegido, info_p, bajones_info, float(umbral_bajon_pct))
-        max_bar_i = max(sec["l1_val"], sec["l2_val"], sec["l3_val"], 1.0)
-        pct_l1 = min(100.0, (sec["l1_val"] / max_bar_i) * 100.0)
-        pct_l2 = min(100.0, (sec["l2_val"] / max_bar_i) * 100.0)
-        pct_l3 = min(100.0, (sec["l3_val"] / max_bar_i) * 100.0)
-
-        col_l1 = "#FF4C4C" if sec["fase_max_i"] == "L1" else "#22C55E"
-        col_l2 = "#FF4C4C" if sec["fase_max_i"] == "L2" else "#22C55E"
-        col_l3 = "#FF4C4C" if sec["fase_max_i"] == "L3" else "#22C55E"
-
-        acciones_html = "".join(f"<li>{acc}</li>" for acc in sec["acciones"])
 
         st.markdown(
-            f"""
-            <div style="background-color:#050a10; border:1px solid #1e293b; border-radius:10px; padding:20px; color:#f8fafc;">
-                <div style="font-size:11px; letter-spacing:1.2px; color:#38bdf8; font-weight:700;">MONITOREO ELECTROMECÁNICO</div>
-                <div style="font-size:12px; letter-spacing:0.8px; color:{sec['condicion_color']}; font-weight:700; margin-top:2px;">{sec['condicion_badge']}</div>
-                <div style="font-size:24px; font-weight:800; color:#ffffff; margin-top:2px;">POZO {pozo_elegido}</div>
-                <div style="font-size:12px; color:#94a3b8; margin-bottom:16px;">{sec['periodo_txt']}</div>
-
-                <div style="font-size:13px; font-weight:700; letter-spacing:0.6px; color:#e2e8f0; border-bottom:1px solid #1e293b; padding-bottom:6px; margin-bottom:12px;">1. RESUMEN DEL ESTADO OPERATIVO</div>
-                <div style="display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-bottom:18px;">
-                    <div>
-                        <div style="font-size:22px; font-weight:800; color:#FF4C4C;">{sec['di_str']}</div>
-                        <div style="font-size:12px; color:#cbd5e1;">Desbalance de corriente</div>
-                    </div>
-                    <div>
-                        <div style="font-size:22px; font-weight:800; color:#22C55E;">{sec['dv_str']}</div>
-                        <div style="font-size:12px; color:#cbd5e1;">Desbalance de voltaje</div>
-                    </div>
-                    <div>
-                        <div style="font-size:22px; font-weight:800; color:#ffffff;">{sec['iprom_str']}</div>
-                        <div style="font-size:12px; color:#cbd5e1;">Corriente promedio</div>
-                    </div>
-                    <div>
-                        <div style="font-size:22px; font-weight:800; color:#ffffff;">{sec['vprom_str']}</div>
-                        <div style="font-size:12px; color:#cbd5e1;">Voltaje promedio</div>
-                    </div>
-                </div>
-
-                <div style="font-size:13px; font-weight:700; letter-spacing:0.6px; color:#e2e8f0; border-bottom:1px solid #1e293b; padding-bottom:6px; margin-bottom:10px;">2. PRINCIPAL HALLAZGO</div>
-                <div style="display:flex; justify-content:space-between; font-size:12px; color:#cbd5e1; margin-bottom:8px;">
-                    <b>Distribución de corriente</b>
-                    <span>Amperes</span>
-                </div>
-
-                <div style="margin-bottom:8px;">
-                    <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:3px;">
-                        <b>L1</b><b>{sec['l1_val']:.2f} A</b>
-                    </div>
-                    <div style="background:#1e293b; height:8px; border-radius:999px; overflow:hidden;">
-                        <div style="width:{pct_l1:.1f}%; background:{col_l1}; height:100%;"></div>
-                    </div>
-                </div>
-
-                <div style="margin-bottom:8px;">
-                    <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:3px;">
-                        <b>L2</b><b>{sec['l2_val']:.2f} A</b>
-                    </div>
-                    <div style="background:#1e293b; height:8px; border-radius:999px; overflow:hidden;">
-                        <div style="width:{pct_l2:.1f}%; background:{col_l2}; height:100%;"></div>
-                    </div>
-                </div>
-
-                <div style="margin-bottom:12px;">
-                    <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:3px;">
-                        <b>L3</b><b>{sec['l3_val']:.2f} A</b>
-                    </div>
-                    <div style="background:#1e293b; height:8px; border-radius:999px; overflow:hidden;">
-                        <div style="width:{pct_l3:.1f}%; background:{col_l3}; height:100%;"></div>
-                    </div>
-                </div>
-
-                <div style="font-size:12px; color:#e2e8f0; margin-bottom:18px;">
-                    <b>Diagnóstico:</b> {sec['hallazgo_diag']}
-                </div>
-
-                <div style="font-size:13px; font-weight:700; letter-spacing:0.6px; color:#e2e8f0; border-bottom:1px solid #1e293b; padding-bottom:6px; margin-bottom:10px;">3. CALIDAD DEL SUMINISTRO ELÉCTRICO</div>
-                <div style="font-size:12px; font-weight:700; color:#ffffff; margin-bottom:4px;">Eventos de caída de tensión</div>
-                <div style="font-size:22px; font-weight:800; color:#38bdf8; margin-bottom:6px;">{sec['n_baj']}</div>
-                <div style="font-size:12px; color:#cbd5e1; margin-bottom:18px;">{sec['calidad_txt']}</div>
-
-                <div style="font-size:13px; font-weight:700; letter-spacing:0.6px; color:#e2e8f0; border-bottom:1px solid #1e293b; padding-bottom:6px; margin-bottom:10px;">4. DICTAMEN Y ACCIONES RECOMENDADAS</div>
-                <div style="font-size:11px; font-weight:700; letter-spacing:0.6px; color:#FF4C4C; margin-bottom:6px;">PRIORIDAD ALTA DE INSPECCIÓN</div>
-                <ol style="margin:0 0 18px 18px; padding:0; font-size:12px; color:#e2e8f0; line-height:1.6;">
-                    {acciones_html}
-                </ol>
-
-                <div style="font-size:13px; font-weight:700; letter-spacing:0.6px; color:#e2e8f0; border-bottom:1px solid #1e293b; padding-bottom:6px; margin-bottom:10px;">5. CONCLUSIÓN EJECUTIVA</div>
-                <div style="font-size:12px; color:#f1f5f9; line-height:1.55; margin-bottom:14px;">{sec['conclusion_txt']}</div>
-
-                <div style="font-size:11px; color:#94a3b8; border-top:1px solid #1e293b; padding-top:8px;">{sec['fuente_txt']}</div>
-            </div>
-            """,
+            f'<div style="font-size:11px;letter-spacing:1.2px;color:#38bdf8;font-weight:700;">MONITOREO ELECTROMECÁNICO</div>'
+            f'<div style="font-size:12px;letter-spacing:0.8px;color:{sec["condicion_color"]};font-weight:700;margin-top:2px;">{sec["condicion_badge"]}</div>'
+            f'<div style="font-size:26px;font-weight:800;color:#ffffff;margin-top:2px;">POZO {pozo_elegido}</div>'
+            f'<div style="font-size:12px;color:#94a3b8;margin-bottom:14px;">{sec["periodo_txt"]}</div>',
             unsafe_allow_html=True,
         )
+
+        st.markdown("##### 1. RESUMEN DEL ESTADO OPERATIVO")
+        r1c1, r1c2 = st.columns(2)
+        with r1c1:
+            st.markdown(
+                f'<div style="font-size:24px;font-weight:800;color:#FF4C4C;">{sec["di_str"]}</div>'
+                f'<div style="font-size:12px;color:#cbd5e1;margin-bottom:10px;">Desbalance de corriente</div>',
+                unsafe_allow_html=True,
+            )
+        with r1c2:
+            st.markdown(
+                f'<div style="font-size:24px;font-weight:800;color:#22C55E;">{sec["dv_str"]}</div>'
+                f'<div style="font-size:12px;color:#cbd5e1;margin-bottom:10px;">Desbalance de voltaje</div>',
+                unsafe_allow_html=True,
+            )
+
+        r2c1, r2c2 = st.columns(2)
+        with r2c1:
+            st.markdown(
+                f'<div style="font-size:24px;font-weight:800;color:#ffffff;">{sec["iprom_str"]}</div>'
+                f'<div style="font-size:12px;color:#cbd5e1;margin-bottom:12px;">Corriente promedio</div>',
+                unsafe_allow_html=True,
+            )
+        with r2c2:
+            st.markdown(
+                f'<div style="font-size:24px;font-weight:800;color:#ffffff;">{sec["vprom_str"]}</div>'
+                f'<div style="font-size:12px;color:#cbd5e1;margin-bottom:12px;">Voltaje promedio</div>',
+                unsafe_allow_html=True,
+            )
+
+        st.markdown("##### 2. PRINCIPAL HALLAZGO")
+        st.markdown(
+            '<div style="display:flex;justify-content:space-between;font-size:13px;color:#cbd5e1;margin-bottom:8px;">'
+            '<b>Distribución de corriente</b><span>Amperes</span></div>',
+            unsafe_allow_html=True,
+        )
+        max_bar_i = max(sec["l1_val"], sec["l2_val"], sec["l3_val"], 1.0)
+        _render_barra_fase("L1", sec["l1_val"], max_bar_i, sec["fase_max_i"] == "L1")
+        _render_barra_fase("L2", sec["l2_val"], max_bar_i, sec["fase_max_i"] == "L2")
+        _render_barra_fase("L3", sec["l3_val"], max_bar_i, sec["fase_max_i"] == "L3")
+
+        st.markdown(
+            f'<div style="font-size:13px;color:#e2e8f0;margin-top:6px;margin-bottom:14px;">'
+            f'<b>Diagnóstico:</b> {sec["hallazgo_diag"]}</div>',
+            unsafe_allow_html=True,
+        )
+
+        st.markdown("##### 3. CALIDAD DEL SUMINISTRO ELÉCTRICO")
+        st.markdown(
+            f'<div style="font-size:13px;font-weight:700;color:#ffffff;">Eventos de caída de tensión</div>'
+            f'<div style="font-size:24px;font-weight:800;color:#38bdf8;margin:2px 0 6px 0;">{sec["n_baj"]}</div>'
+            f'<div style="font-size:13px;color:#cbd5e1;margin-bottom:14px;">{sec["calidad_txt"]}</div>',
+            unsafe_allow_html=True,
+        )
+
+        st.markdown("##### 4. DICTAMEN Y ACCIONES RECOMENDADAS")
+        st.markdown(
+            '<div style="font-size:11px;font-weight:700;letter-spacing:0.6px;color:#FF4C4C;margin-bottom:6px;">PRIORIDAD ALTA DE INSPECCIÓN</div>',
+            unsafe_allow_html=True,
+        )
+        for idx_acc, acc_txt in enumerate(sec["acciones"], start=1):
+            st.markdown(f"{idx_acc}. {acc_txt}")
+
+        st.markdown("##### 5. CONCLUSIÓN EJECUTIVA")
+        st.markdown(sec["conclusion_txt"])
+        st.caption(sec["fuente_txt"])
 
         pdf_bytes = _generar_pdf_informe_ejecutivo(pozo_elegido, info_p, sec, bajones_info)
         st.download_button(
