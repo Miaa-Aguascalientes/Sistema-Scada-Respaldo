@@ -6767,7 +6767,7 @@ def _extraer_voltajes_pozo(info: dict) -> tuple[str, str, str]:
     return tv1, tv2, tv3
 
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=3600, show_spinner=False)
 def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
     if not tags_tuple:
         return pd.DataFrame()
@@ -6818,7 +6818,7 @@ def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=1800)
+@st.cache_data(ttl=1800, show_spinner=False)
 def _cargar_serie_pozo_30d(
     t_i1: str,
     t_i2: str,
@@ -6871,30 +6871,36 @@ def _cargar_serie_pozo_30d(
         return pd.DataFrame()
 
     df_serie = pd.DataFrame(index=piv.index)
-    df_serie["L1 (A)"] = piv[ti1.upper()] if ti1 and ti1.upper() in piv.columns else pd.NA
-    df_serie["L2 (A)"] = piv[ti2.upper()] if ti2 and ti2.upper() in piv.columns else pd.NA
-    df_serie["L3 (A)"] = piv[ti3.upper()] if ti3 and ti3.upper() in piv.columns else pd.NA
-    df_serie["V_L1 (V)"] = piv[tv1.upper()] if tv1 and tv1.upper() in piv.columns else pd.NA
-    df_serie["V_L2 (V)"] = piv[tv2.upper()] if tv2 and tv2.upper() in piv.columns else pd.NA
-    df_serie["V_L3 (V)"] = piv[tv3.upper()] if tv3 and tv3.upper() in piv.columns else pd.NA
+    df_serie["L1_raw"] = piv[ti1.upper()] if ti1 and ti1.upper() in piv.columns else pd.NA
+    df_serie["L2_raw"] = piv[ti2.upper()] if ti2 and ti2.upper() in piv.columns else pd.NA
+    df_serie["L3_raw"] = piv[ti3.upper()] if ti3 and ti3.upper() in piv.columns else pd.NA
+    df_serie["V_L1_raw"] = piv[tv1.upper()] if tv1 and tv1.upper() in piv.columns else pd.NA
+    df_serie["V_L2_raw"] = piv[tv2.upper()] if tv2 and tv2.upper() in piv.columns else pd.NA
+    df_serie["V_L3_raw"] = piv[tv3.upper()] if tv3 and tv3.upper() in piv.columns else pd.NA
     df_serie = df_serie.dropna(how="all")
     if df_serie.empty:
         return pd.DataFrame()
 
-    l1_s = pd.to_numeric(df_serie["L1 (A)"], errors="coerce").ffill().fillna(0.0)
-    l2_s = pd.to_numeric(df_serie["L2 (A)"], errors="coerce").ffill().fillna(0.0)
-    l3_s = pd.to_numeric(df_serie["L3 (A)"], errors="coerce").ffill().fillna(0.0)
+    # Corrientes: omitir caídas bruscas / paros momentáneos para analizar el desbalance en régimen
+    i_df_raw = df_serie[["L1_raw", "L2_raw", "L3_raw"]].apply(pd.to_numeric, errors="coerce")
+    i_med_global = i_df_raw.stack().median() if not i_df_raw.stack().empty else 0.0
+    umbral_i_min = max(1.0, float(i_med_global) * 0.50) if pd.notna(i_med_global) and float(i_med_global) > 0 else 1.0
 
-    prom_i = (l1_s + l2_s + l3_s) / 3.0
-    desv_i = pd.concat(
-        [(l1_s - prom_i).abs(), (l2_s - prom_i).abs(), (l3_s - prom_i).abs()],
+    l1_op = i_df_raw["L1_raw"].where(i_df_raw["L1_raw"] >= umbral_i_min)
+    l2_op = i_df_raw["L2_raw"].where(i_df_raw["L2_raw"] >= umbral_i_min)
+    l3_op = i_df_raw["L3_raw"].where(i_df_raw["L3_raw"] >= umbral_i_min)
+
+    prom_i_op = pd.concat([l1_op, l2_op, l3_op], axis=1).mean(axis=1)
+    desv_i_op = pd.concat(
+        [(l1_op - prom_i_op).abs(), (l2_op - prom_i_op).abs(), (l3_op - prom_i_op).abs()],
         axis=1,
     ).max(axis=1)
-    di_s = ((desv_i / prom_i.replace(0, pd.NA)) * 100.0).fillna(0.0)
+    di_op = ((desv_i_op / prom_i_op.replace(0, pd.NA)) * 100.0)
 
-    v1_s = pd.to_numeric(df_serie["V_L1 (V)"], errors="coerce").ffill().fillna(0.0)
-    v2_s = pd.to_numeric(df_serie["V_L2 (V)"], errors="coerce").ffill().fillna(0.0)
-    v3_s = pd.to_numeric(df_serie["V_L3 (V)"], errors="coerce").ffill().fillna(0.0)
+    # Voltajes: conservar serie completa para detección de caídas/pérdidas CFE
+    v1_s = pd.to_numeric(df_serie["V_L1_raw"], errors="coerce").ffill().fillna(0.0)
+    v2_s = pd.to_numeric(df_serie["V_L2_raw"], errors="coerce").ffill().fillna(0.0)
+    v3_s = pd.to_numeric(df_serie["V_L3_raw"], errors="coerce").ffill().fillna(0.0)
 
     prom_v = (v1_s + v2_s + v3_s) / 3.0
     desv_v = pd.concat(
@@ -6905,11 +6911,11 @@ def _cargar_serie_pozo_30d(
 
     out = pd.DataFrame({
         "fecha": df_serie.index,
-        "L1 (A)": l1_s.round(2),
-        "L2 (A)": l2_s.round(2),
-        "L3 (A)": l3_s.round(2),
-        "I_prom (A)": prom_i.round(2),
-        "D_I (%)": di_s.round(2),
+        "L1 (A)": l1_op.round(2),
+        "L2 (A)": l2_op.round(2),
+        "L3 (A)": l3_op.round(2),
+        "I_prom (A)": prom_i_op.round(2),
+        "D_I (%)": di_op.round(2),
         "V_L1 (V)": v1_s.round(0).astype(int),
         "V_L2 (V)": v2_s.round(0).astype(int),
         "V_L3 (V)": v3_s.round(0).astype(int),
@@ -7204,7 +7210,14 @@ def _aplicar_estilo_hud_grafico(fig_obj, height: int = None, hovermode: str = "c
 
 
 def render_pestana_energetico():
-    st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
+    col_tit, col_btn_ref = st.columns([5, 1])
+    with col_tit:
+        st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
+    with col_btn_ref:
+        if st.button("🔄 Refrescar", key="btn_refrescar_energetico", use_container_width=True):
+            _cargar_referencia_hace_30d_lotes.clear()
+            _cargar_serie_pozo_30d.clear()
+            st.rerun()
 
     df_energ, meta_pozos, diag_info, motivo_vacio = construir_analisis_corrientes_pozos(
         incluir_ref_30d=True
@@ -7373,11 +7386,26 @@ def render_pestana_energetico():
     st.markdown("#### 🔍 Análisis en Particular del Pozo Seleccionado (Corrientes y Voltajes)")
 
     lista_pozos_sel = df_energ["Pozo"].tolist()
-    pozo_elegido = st.selectbox(
-        "Selecciona un pozo para ver su análisis en particular",
-        options=lista_pozos_sel,
-        key="pozo_analisis_energetico_30d",
-    )
+    col_sel, col_btn_30d = st.columns([3, 1])
+    with col_sel:
+        pozo_elegido = st.selectbox(
+            "Selecciona un pozo para ver su análisis en particular",
+            options=lista_pozos_sel,
+            key="pozo_analisis_energetico_30d",
+        )
+    with col_btn_30d:
+        st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
+        cargar_30d_click = st.button(
+            "📈 Cargar histórico 30d",
+            key="btn_cargar_hist_30d_energetico",
+            use_container_width=True,
+        )
+
+    if "hist_30d_cargados_pozos" not in st.session_state:
+        st.session_state["hist_30d_cargados_pozos"] = set()
+
+    if cargar_30d_click and pozo_elegido:
+        st.session_state["hist_30d_cargados_pozos"].add(pozo_elegido)
 
     umbral_bajon_pct = 15.0
 
@@ -7385,15 +7413,20 @@ def render_pestana_energetico():
         datos_p = meta_pozos[pozo_elegido]
         info_p = datos_p["actual"]
 
-        df_hist_p = _cargar_serie_pozo_30d(
-            datos_p["t1"],
-            datos_p["t2"],
-            datos_p["t3"],
-            datos_p["tv1"],
-            datos_p["tv2"],
-            datos_p["tv3"],
-            freq_agrupacion="1h",
-        )
+        hist_ya_pedido = pozo_elegido in st.session_state["hist_30d_cargados_pozos"]
+        df_hist_p = pd.DataFrame()
+        if hist_ya_pedido:
+            with st.spinner(f"Cargando histórico de 30 días para {pozo_elegido}..."):
+                df_hist_p = _cargar_serie_pozo_30d(
+                    datos_p["t1"],
+                    datos_p["t2"],
+                    datos_p["t3"],
+                    datos_p["tv1"],
+                    datos_p["tv2"],
+                    datos_p["tv3"],
+                    freq_agrupacion="1h",
+                )
+
         bajones_info = _detectar_bajones_cfe(df_hist_p, caida_min_pct=float(umbral_bajon_pct))
 
         di_p = float(info_p["D_I (%)"])
@@ -7449,15 +7482,19 @@ def render_pestana_energetico():
         with d6:
             _render_tarjeta_hud(
                 "PERDIDA DE ENERGIA DE CFE",
-                str(n_baj_p),
-                f"Mín. {int(bajones_info['min_voltaje_v'])} V" if n_baj_p > 0 else "Sin pérdida",
-                "#FF4C4C" if n_baj_p > 0 else "#22C55E",
+                str(n_baj_p) if hist_ya_pedido else "—",
+                (f"Mín. {int(bajones_info['min_voltaje_v'])} V" if n_baj_p > 0 else "Sin pérdida") if hist_ya_pedido else "Requiere 30d",
+                ("#FF4C4C" if n_baj_p > 0 else "#22C55E") if hist_ya_pedido else "#94a3b8",
                 ico_naranja,
                 valor_size_px=22,
             )
 
         fig_det = None
-        if not df_hist_p.empty:
+        if not hist_ya_pedido:
+            st.info(
+                f"Presiona **Cargar histórico 30d** para consultar y graficar la serie histórica de 30 días de **{pozo_elegido}** sin ralentizar la carga inicial."
+            )
+        elif not df_hist_p.empty:
             fig_det = make_subplots(
                 rows=3,
                 cols=1,
@@ -7477,6 +7514,7 @@ def render_pestana_energetico():
                     y=df_hist_p["L1 (A)"],
                     mode="lines+markers",
                     name="L1 (A)",
+                    connectgaps=False,
                     line=dict(color="#00E5FF", width=2),
                     marker=dict(size=4, color="#00E5FF"),
                     fill="tozeroy",
@@ -7492,6 +7530,7 @@ def render_pestana_energetico():
                     y=df_hist_p["L2 (A)"],
                     mode="lines+markers",
                     name="L2 (A)",
+                    connectgaps=False,
                     line=dict(color="#FFD700", width=1.8),
                     marker=dict(size=3.5, color="#FFD700"),
                     hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L2: <b>%{y:.2f} A</b><extra></extra>",
@@ -7505,6 +7544,7 @@ def render_pestana_energetico():
                     y=df_hist_p["L3 (A)"],
                     mode="lines+markers",
                     name="L3 (A)",
+                    connectgaps=False,
                     line=dict(color="#FF8C00", width=1.8),
                     marker=dict(size=3.5, color="#FF8C00"),
                     hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L3: <b>%{y:.2f} A</b><extra></extra>",
@@ -7561,6 +7601,7 @@ def render_pestana_energetico():
                     y=df_hist_p["D_I (%)"],
                     mode="lines+markers",
                     name="D_I (%)",
+                    connectgaps=False,
                     line=dict(color="#00E5FF", width=2.1),
                     marker=dict(size=4, color="#00E5FF"),
                     fill="tozeroy",
@@ -7584,6 +7625,8 @@ def render_pestana_energetico():
             fig_det.update_xaxes(title_text="Fecha / Hora", row=3, col=1)
 
             st.plotly_chart(fig_det, use_container_width=True)
+        else:
+            st.warning(f"No se encontraron registros históricos de 30 días para {pozo_elegido}.")
 
         # --- INFORME EJECUTIVO EN PANTALLA ---
         sec = _construir_secciones_informe(pozo_elegido, info_p, bajones_info, float(umbral_bajon_pct))
