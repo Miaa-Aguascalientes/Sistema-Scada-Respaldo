@@ -6363,6 +6363,7 @@ def _extraer_voltajes_pozo(info: dict) -> tuple[str, str, str]:
 
 @st.cache_data(ttl=1800)
 def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
+    """Consulta rápida alrededor de hace 30 días (30d ± 12h) para calcular comparativa y tendencia."""
     if not tags_tuple:
         return pd.DataFrame()
 
@@ -6385,8 +6386,8 @@ def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
             FROM vfitagnumhistory h
             JOIN VfiTagRef r ON h.GATEID = r.GATEID
             WHERE r.NAME IN ({tags_sql})
-              AND h.FECHA >= DATE_SUB(NOW(), INTERVAL 31 DAY)
-              AND h.FECHA <= DATE_SUB(NOW(), INTERVAL 29 DAY)
+              AND h.FECHA >= DATE_SUB(NOW(), INTERVAL 30 DAY) - INTERVAL 12 HOUR
+              AND h.FECHA <= DATE_SUB(NOW(), INTERVAL 30 DAY) + INTERVAL 12 HOUR
         """
         try:
             df_lote = pd.read_sql(query, engine)
@@ -6422,7 +6423,7 @@ def _cargar_serie_pozo_30d(
     t_v3: str = "",
     freq_agrupacion: str = "30min",
 ) -> pd.DataFrame:
-    """Carga el histórico de 30 días de un pozo agregado a 30min (rápido) para corrientes y voltajes."""
+    """Carga el histórico de 30 días de un pozo agregado a 30min para corrientes y voltajes."""
     engine = _obtener_engine_scada()
     if not engine:
         return pd.DataFrame()
@@ -6515,7 +6516,7 @@ def _cargar_serie_pozo_30d(
     return out.reset_index(drop=True)
 
 
-def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = False):
+def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
     fn_mapa = globals().get("cargar_mapa_pozos_desde_db")
     if not callable(fn_mapa):
         return pd.DataFrame(), {}, {}, "No se encontró `cargar_mapa_pozos_desde_db` en este punto del script."
@@ -6645,7 +6646,7 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = False):
         if r30_v1 is not None and r30_v2 is not None and r30_v3 is not None:
             _, _, dv_30d = _calcular_desbalance_3fases(float(r30_v1), float(r30_v2), float(r30_v3), decimales=0)
 
-        tendencia_txt, _ = _clasificar_tendencia_30d(di_actual, di_30d) if incluir_ref_30d else ("Sin cargar", "#9E9E9E")
+        tendencia_txt, _ = _clasificar_tendencia_30d(di_actual, di_30d)
 
         meta_pozos[nombre_pozo] = {
             "t1": t1,
@@ -6687,20 +6688,20 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = False):
             "Pozo": nombre_pozo,
             "Diagnóstico": diagnostico_corto,
             "D_I (%)": round(float(di_actual), 2),
-            "D_V (%)": round(float(dv_actual), 2) if tiene_voltaje else pd.NA,
-            "Hace 30 días D_I (%)": round(float(di_30d), 2) if di_30d is not None else pd.NA,
-            "Hace 30 días D_V (%)": round(float(dv_30d), 2) if dv_30d is not None else pd.NA,
+            "D_V (%)": round(float(dv_actual), 2) if tiene_voltaje else float("nan"),
+            "Hace 30 días D_I (%)": round(float(di_30d), 2) if di_30d is not None else float("nan"),
+            "Hace 30 días D_V (%)": round(float(dv_30d), 2) if dv_30d is not None else float("nan"),
             "Tendencia": tendencia_txt,
             "I1 (A)": round(float(i1), 2),
             "I2 (A)": round(float(i2), 2),
             "I3 (A)": round(float(i3), 2),
             "I_prom (A)": round(float(i_prom), 2),
             "Desv. Máx I (A)": round(float(max_desv_i), 2),
-            "V_L1 (V)": int(v1) if tiene_voltaje else pd.NA,
-            "V_L2 (V)": int(v2) if tiene_voltaje else pd.NA,
-            "V_L3 (V)": int(v3) if tiene_voltaje else pd.NA,
-            "V_prom (V)": int(v_prom) if tiene_voltaje else pd.NA,
-            "Desv. Máx V (V)": int(max_desv_v) if tiene_voltaje else pd.NA,
+            "V_L1 (V)": int(v1) if tiene_voltaje else float("nan"),
+            "V_L2 (V)": int(v2) if tiene_voltaje else float("nan"),
+            "V_L3 (V)": int(v3) if tiene_voltaje else float("nan"),
+            "V_prom (V)": int(v_prom) if tiene_voltaje else float("nan"),
+            "Desv. Máx V (V)": int(max_desv_v) if tiene_voltaje else float("nan"),
             "Interpretación": interpretacion,
             "Rango": rango_txt,
             "Fase Mayor Desv. I": fase_critica_i,
@@ -6738,14 +6739,8 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = False):
 def render_pestana_energetico():
     st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
 
-    incluir_ref_30d = st.checkbox(
-        "Calcular comparativa y tendencia vs. hace 30 días en tabla general",
-        value=False,
-        key="chk_ref_30d_energetico",
-    )
-
     df_energ, meta_pozos, diag_info, motivo_vacio = construir_analisis_corrientes_pozos(
-        incluir_ref_30d=incluir_ref_30d
+        incluir_ref_30d=True
     )
 
     if df_energ.empty or not meta_pozos:
@@ -6921,27 +6916,27 @@ def render_pestana_energetico():
         "Fase Mayor Desv. V",
         "Última Lectura",
     ]
-    formato_columnas = {
-        "D_I (%)": "{:.2f}",
-        "D_V (%)": "{:.2f}",
-        "Hace 30 días D_I (%)": "{:.2f}",
-        "Hace 30 días D_V (%)": "{:.2f}",
-        "I1 (A)": "{:.2f}",
-        "I2 (A)": "{:.2f}",
-        "I3 (A)": "{:.2f}",
-        "I_prom (A)": "{:.2f}",
-        "Desv. Máx I (A)": "{:.2f}",
-        "V_L1 (V)": "{:.0f}",
-        "V_L2 (V)": "{:.0f}",
-        "V_L3 (V)": "{:.0f}",
-        "V_prom (V)": "{:.0f}",
-        "Desv. Máx V (V)": "{:.0f}",
-    }
+
+    df_tabla_mostrar = df_vista[cols_tabla].copy()
+    for col_pct in ("D_I (%)", "D_V (%)", "Hace 30 días D_I (%)", "Hace 30 días D_V (%)"):
+        df_tabla_mostrar[col_pct] = df_tabla_mostrar[col_pct].apply(
+            lambda x: f"{float(x):.2f}" if pd.notna(x) else "N/A"
+        )
+    for col_amp in ("I1 (A)", "I2 (A)", "I3 (A)", "I_prom (A)", "Desv. Máx I (A)"):
+        df_tabla_mostrar[col_amp] = df_tabla_mostrar[col_amp].apply(
+            lambda x: f"{float(x):.2f}" if pd.notna(x) else "N/A"
+        )
+    for col_vol in ("V_L1 (V)", "V_L2 (V)", "V_L3 (V)", "V_prom (V)", "Desv. Máx V (V)"):
+        df_tabla_mostrar[col_vol] = df_tabla_mostrar[col_vol].apply(
+            lambda x: f"{int(round(float(x)))}" if pd.notna(x) else "N/A"
+        )
+
+    df_tabla_mostrar["_color"] = df_vista["_color"].values
+    df_tabla_mostrar["_color_diag"] = df_vista["_color_diag"].values
 
     st.dataframe(
-        df_vista[cols_tabla + ["_color", "_color_diag"]]
+        df_tabla_mostrar
         .style
-        .format(formato_columnas, na_rep="N/A")
         .apply(_pintar_filas, axis=1)
         .set_properties(**{"text-align": "center"}),
         column_config={"_color": None, "_color_diag": None},
