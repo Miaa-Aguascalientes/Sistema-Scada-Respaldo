@@ -6153,6 +6153,43 @@ import pandas as pd
 import plotly.express as px
 
 
+def _ejecutar_consulta_segura(query: str, origen_tipo: str = "dic") -> pd.DataFrame:
+    """Ejecuta una consulta usando obtener_datos si existe, o busca un motor/DataFrame disponible."""
+    fn_obtener = globals().get("obtener_datos")
+    if callable(fn_obtener):
+        try:
+            res = fn_obtener(query, origen_tipo)
+            if isinstance(res, pd.DataFrame):
+                return res
+        except TypeError:
+            try:
+                res = fn_obtener(query)
+                if isinstance(res, pd.DataFrame):
+                    return res
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    # Respaldo por motores SQLAlchemy conocidos si obtener_datos no existe o falló
+    posibles_motores = (
+        [globals().get("ENGINE_DIC"), globals().get("ENGINE_SCADA")]
+        if origen_tipo == "dic"
+        else [globals().get("ENGINE_SCADA"), globals().get("ENGINE_DIC")]
+    )
+    for extra_key in ("engine_dic", "engine_scada", "engine"):
+        posibles_motores.append(globals().get(extra_key))
+
+    for eng in posibles_motores:
+        if eng is not None:
+            try:
+                return pd.read_sql(query, eng)
+            except Exception:
+                continue
+
+    return pd.DataFrame()
+
+
 def _consultar_ultimos_valores_tags(tags_lista):
     tags_limpios = [str(t).strip() for t in tags_lista if pd.notnull(t) and str(t).strip() != ""]
     tags_unicos = list(dict.fromkeys(tags_limpios))
@@ -6174,8 +6211,8 @@ def _consultar_ultimos_valores_tags(tags_lista):
                   WHERE GATEID = h.GATEID
               )
         """
-        df_lote = obtener_datos(query, "scada")
-        if not df_lote.empty:
+        df_lote = _ejecutar_consulta_segura(query, "scada")
+        if not df_lote.empty and "NAME" in df_lote.columns and "VALUE" in df_lote.columns:
             for _, r in df_lote.iterrows():
                 mapa_valores[str(r["NAME"])] = r["VALUE"]
     return mapa_valores
@@ -6193,10 +6230,19 @@ def _clasificar_separacion_corriente(sep_pct: float):
 
 
 def construir_analisis_corrientes_pozos() -> pd.DataFrame:
-    df_base = obtener_datos(
+    df_base = _ejecutar_consulta_segura(
         "SELECT * FROM Diccionario_de_pozos WHERE bomba != 'Sin telemetria'",
         "dic"
     )
+
+    # Si no se pudo consultar por SQL, intenta reutilizar df_dic si ya existe en memoria
+    if df_base.empty:
+        for nombre_df in ("df_dic", "df_pozos", "diccionario_pozos_df"):
+            cand = globals().get(nombre_df)
+            if isinstance(cand, pd.DataFrame) and not cand.empty:
+                df_base = cand.copy()
+                break
+
     if df_base.empty:
         return pd.DataFrame()
 
@@ -6264,7 +6310,7 @@ st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos (L1 / L2 / L3)
 df_energ = construir_analisis_corrientes_pozos()
 
 if df_energ.empty:
-    st.warning("No se encontraron lecturas activas de `amperaje_L1`, `amperaje_L2` y `amperaje_L3` en SCADA.")
+    st.warning("No se encontraron lecturas activas de `amperaje_L1`, `amperaje_L2` y `amperaje_L3` en SCADA o no hay conexión activa.")
 else:
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Pozos con Corriente", len(df_energ))
