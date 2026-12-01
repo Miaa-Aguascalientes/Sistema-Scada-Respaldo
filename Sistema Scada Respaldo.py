@@ -7177,6 +7177,40 @@ def _render_barra_fase(etiqueta: str, valor_a: float, max_a: float, es_critica: 
     st.markdown(html_barra, unsafe_allow_html=True)
 
 
+def _aplicar_estilo_hud_grafico(fig_obj, height: int = None, hovermode: str = "closest"):
+    grid_color = "rgba(148, 163, 184, 0.12)"
+    layout_kwargs = dict(
+        template="plotly_dark",
+        paper_bgcolor="#050a10",
+        plot_bgcolor="#050a10",
+        font=dict(color="#cbd5e1", size=11),
+        hovermode=hovermode,
+        dragmode="zoom",
+        hoverlabel=dict(
+            bgcolor="#071322",
+            bordercolor="#00E5FF",
+            font=dict(color="#f8fafc", size=12),
+        ),
+    )
+    if height is not None:
+        layout_kwargs["height"] = height
+    fig_obj.update_layout(**layout_kwargs)
+    fig_obj.update_xaxes(
+        showgrid=True,
+        gridcolor=grid_color,
+        zeroline=False,
+        linecolor="rgba(148, 163, 184, 0.22)",
+        tickfont=dict(color="#94a3b8", size=11),
+    )
+    fig_obj.update_yaxes(
+        showgrid=True,
+        gridcolor=grid_color,
+        zeroline=False,
+        linecolor="rgba(148, 163, 184, 0.22)",
+        tickfont=dict(color="#94a3b8", size=11),
+    )
+
+
 def render_pestana_energetico():
     st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
 
@@ -7263,13 +7297,32 @@ def render_pestana_energetico():
             "Tendencia",
             "Última Lectura",
         ],
-        title="Desbalance de Corriente D_I (%) y Voltaje D_V (%) por Pozo Encendido",
+        title="Desbalance de Corriente D_I (%) por Pozo Encendido",
     )
-    fig_di.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", annotation_text="3% D_I")
-    fig_di.add_hline(y=5.0, line_dash="dash", line_color="#FF8C00", annotation_text="5% D_I")
-    fig_di.add_hline(y=10.0, line_dash="solid", line_color="#FF0000", annotation_text="10% D_I")
+    fig_di.add_hline(
+        y=3.0,
+        line_dash="dot",
+        line_color="#22C55E",
+        annotation_text="3% D_I",
+        annotation_font=dict(color="#22C55E", size=11),
+    )
+    fig_di.add_hline(
+        y=5.0,
+        line_dash="dash",
+        line_color="#FFD700",
+        annotation_text="5% D_I",
+        annotation_font=dict(color="#FFD700", size=11),
+    )
+    fig_di.add_hline(
+        y=10.0,
+        line_dash="dash",
+        line_color="#FF4C4C",
+        annotation_text="10% D_I",
+        annotation_font=dict(color="#FF4C4C", size=11),
+    )
 
     fig_di.update_traces(
+        marker=dict(line=dict(width=0)),
         hovertemplate=(
             "<b>Pozo: %{x}</b><br>"
             "<b>D_I Actual: %{y:.2f}%</b> | <b>D_V Actual: %{customdata[0]}</b><br>"
@@ -7282,20 +7335,12 @@ def render_pestana_energetico():
             "<extra></extra>"
         )
     )
+    _aplicar_estilo_hud_grafico(fig_di, height=390, hovermode="closest")
     fig_di.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#000000",
-        plot_bgcolor="#081421",
         xaxis_title="Pozo",
         yaxis_title="Desbalance D_I (%)",
-        hovermode="closest",
-        dragmode="zoom",
-        hoverlabel=dict(
-            bgcolor="#0b1a29",
-            bordercolor="#00d4ff",
-            font=dict(color="#ffffff", size=12),
-        ),
         xaxis=dict(tickangle=-45),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, bgcolor="rgba(0,0,0,0)"),
     )
     st.plotly_chart(fig_di, use_container_width=True)
 
@@ -7473,7 +7518,7 @@ def render_pestana_energetico():
                 rows=4,
                 cols=1,
                 shared_xaxes=True,
-                vertical_spacing=0.07,
+                vertical_spacing=0.075,
                 subplot_titles=(
                     f"Corrientes por Fase (L1, L2, L3) — {pozo_elegido}",
                     f"Voltajes por Fase (voltaje_L1, voltaje_L2, voltaje_L3) — {pozo_elegido}",
@@ -7487,9 +7532,12 @@ def render_pestana_energetico():
                 go.Scatter(
                     x=df_hist_p["fecha"],
                     y=df_hist_p["L1 (A)"],
-                    mode="lines",
+                    mode="lines+markers",
                     name="L1 (A)",
                     line=dict(color="#00E5FF", width=2),
+                    marker=dict(size=4, color="#00E5FF"),
+                    fill="tozeroy",
+                    fillcolor="rgba(0, 229, 255, 0.12)",
                     hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L1: <b>%{y:.2f} A</b><extra></extra>",
                 ),
                 row=1,
@@ -7499,9 +7547,10 @@ def render_pestana_energetico():
                 go.Scatter(
                     x=df_hist_p["fecha"],
                     y=df_hist_p["L2 (A)"],
-                    mode="lines",
+                    mode="lines+markers",
                     name="L2 (A)",
-                    line=dict(color="#FFD700", width=2),
+                    line=dict(color="#FFD700", width=1.8),
+                    marker=dict(size=3.5, color="#FFD700"),
                     hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L2: <b>%{y:.2f} A</b><extra></extra>",
                 ),
                 row=1,
@@ -7511,9 +7560,10 @@ def render_pestana_energetico():
                 go.Scatter(
                     x=df_hist_p["fecha"],
                     y=df_hist_p["L3 (A)"],
-                    mode="lines",
+                    mode="lines+markers",
                     name="L3 (A)",
-                    line=dict(color="#FF8C00", width=2),
+                    line=dict(color="#FF8C00", width=1.8),
+                    marker=dict(size=3.5, color="#FF8C00"),
                     hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L3: <b>%{y:.2f} A</b><extra></extra>",
                 ),
                 row=1,
@@ -7524,9 +7574,12 @@ def render_pestana_energetico():
                 go.Scatter(
                     x=df_hist_p["fecha"],
                     y=df_hist_p["V_L1 (V)"],
-                    mode="lines",
+                    mode="lines+markers",
                     name="V_L1 (V)",
-                    line=dict(color="#00FF00", width=2),
+                    line=dict(color="#00E5FF", width=2),
+                    marker=dict(size=4, color="#00E5FF"),
+                    fill="tozeroy",
+                    fillcolor="rgba(0, 229, 255, 0.12)",
                     hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L1: <b>%{y:.0f} V</b><extra></extra>",
                 ),
                 row=2,
@@ -7536,9 +7589,10 @@ def render_pestana_energetico():
                 go.Scatter(
                     x=df_hist_p["fecha"],
                     y=df_hist_p["V_L2 (V)"],
-                    mode="lines",
+                    mode="lines+markers",
                     name="V_L2 (V)",
-                    line=dict(color="#00D4FF", width=2),
+                    line=dict(color="#22C55E", width=1.8),
+                    marker=dict(size=3.5, color="#22C55E"),
                     hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L2: <b>%{y:.0f} V</b><extra></extra>",
                 ),
                 row=2,
@@ -7548,9 +7602,10 @@ def render_pestana_energetico():
                 go.Scatter(
                     x=df_hist_p["fecha"],
                     y=df_hist_p["V_L3 (V)"],
-                    mode="lines",
+                    mode="lines+markers",
                     name="V_L3 (V)",
-                    line=dict(color="#FF00FF", width=2),
+                    line=dict(color="#FACC15", width=1.8),
+                    marker=dict(size=3.5, color="#FACC15"),
                     hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L3: <b>%{y:.0f} V</b><extra></extra>",
                 ),
                 row=2,
@@ -7561,43 +7616,41 @@ def render_pestana_energetico():
                 go.Scatter(
                     x=df_hist_p["fecha"],
                     y=df_hist_p["D_I (%)"],
-                    mode="lines",
+                    mode="lines+markers",
                     name="D_I (%)",
-                    line=dict(color="#FF4C4C", width=2.2),
+                    line=dict(color="#00E5FF", width=2.1),
+                    marker=dict(size=4, color="#00E5FF"),
                     fill="tozeroy",
-                    fillcolor="rgba(255, 76, 76, 0.14)",
+                    fillcolor="rgba(0, 229, 255, 0.16)",
                     hovertemplate="%{x|%d/%m/%Y %H:%M}<br>D_I: <b>%{y:.2f}%</b><extra></extra>",
                 ),
                 row=3,
                 col=1,
             )
-            fig_det.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", row=3, col=1)
-            fig_det.add_hline(y=5.0, line_dash="dash", line_color="#FF8C00", row=3, col=1)
-            fig_det.add_hline(y=10.0, line_dash="solid", line_color="#FF0000", row=3, col=1)
+            fig_det.add_hline(y=3.0, line_dash="dash", line_color="#22C55E", row=3, col=1)
+            fig_det.add_hline(y=5.0, line_dash="dash", line_color="#FFD700", row=3, col=1)
+            fig_det.add_hline(y=10.0, line_dash="dash", line_color="#FF4C4C", row=3, col=1)
 
             fig_det.add_trace(
                 go.Scatter(
                     x=df_hist_p["fecha"],
                     y=df_hist_p["D_V (%)"],
-                    mode="lines",
+                    mode="lines+markers",
                     name="D_V (%)",
-                    line=dict(color="#FFD700", width=2.2),
+                    line=dict(color="#00E5FF", width=2.1),
+                    marker=dict(size=4, color="#00E5FF"),
                     fill="tozeroy",
-                    fillcolor="rgba(255, 215, 0, 0.14)",
+                    fillcolor="rgba(0, 229, 255, 0.16)",
                     hovertemplate="%{x|%d/%m/%Y %H:%M}<br>D_V: <b>%{y:.2f}%</b><extra></extra>",
                 ),
                 row=4,
                 col=1,
             )
-            fig_det.add_hline(y=1.0, line_dash="dash", line_color="#FF4C4C", row=4, col=1)
+            fig_det.add_hline(y=1.0, line_dash="dash", line_color="#FFD700", row=4, col=1)
 
+            _aplicar_estilo_hud_grafico(fig_det, height=860, hovermode="x unified")
             fig_det.update_layout(
-                template="plotly_dark",
-                paper_bgcolor="#000000",
-                plot_bgcolor="#081421",
-                height=860,
-                hovermode="x unified",
-                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, bgcolor="rgba(0,0,0,0)"),
             )
             fig_det.update_yaxes(title_text="Corriente (A)", row=1, col=1)
             fig_det.update_yaxes(title_text="Voltaje (V)", row=2, col=1)
