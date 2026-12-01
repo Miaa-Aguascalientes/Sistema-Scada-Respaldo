@@ -6170,6 +6170,33 @@ def _desempaquetar_scada(lectura):
         return 0.0, fecha_str, False
 
 
+def _indexar_scada_normalizado(mapa_scada: dict) -> dict:
+    """Crea un índice en MAYÚSCULAS y sin espacios para empatar tags aunque cambie el case."""
+    idx = {}
+    if not isinstance(mapa_scada, dict):
+        return idx
+    for k, v in mapa_scada.items():
+        if k is None:
+            continue
+        k_str = str(k).strip()
+        if not k_str:
+            continue
+        idx[k_str] = v
+        idx.setdefault(k_str.upper(), v)
+    return idx
+
+
+def _buscar_lectura_scada(mapa_scada: dict, idx_norm: dict, tag: str):
+    if not tag:
+        return None
+    t = str(tag).strip()
+    if not t:
+        return None
+    if isinstance(mapa_scada, dict) and t in mapa_scada:
+        return mapa_scada[t]
+    return idx_norm.get(t) or idx_norm.get(t.upper())
+
+
 def _calcular_desbalance_3fases(v1: float, v2: float, v3: float):
     """Calcula promedio, máxima desviación absoluta y porcentaje de desbalance (D_x %)."""
     prom = (v1 + v2 + v3) / 3.0
@@ -6283,15 +6310,45 @@ def _sql_in_list(valores) -> str:
     return ", ".join(limpios)
 
 
-def _extraer_tag_campo(info: dict, campo: str) -> str:
-    val = info.get(campo)
+def _limpiar_tag_val(val) -> str:
     if val is None:
         return ""
     if isinstance(val, (list, tuple)):
         return str(val[0]).strip() if len(val) > 0 and val[0] is not None and not pd.isna(val[0]) else ""
     if pd.isna(val):
         return ""
-    return str(val).strip()
+    s = str(val).strip()
+    if s.lower() in ("none", "nan", "nat", "null", ""):
+        return ""
+    return s
+
+
+def _extraer_voltajes_pozo(info: dict) -> tuple[str, str, str]:
+    """Extrae (voltaje_L1, voltaje_L2, voltaje_L3) buscando en las claves más comunes del dict del pozo."""
+    if not isinstance(info, dict):
+        return "", "", ""
+
+    # 1. Claves directas exactas o en minúsculas
+    candidatos_1 = ("voltaje_L1", "voltaje_l1", "v1", "V1")
+    candidatos_2 = ("voltaje_L2", "voltaje_l2", "v2", "V2")
+    candidatos_3 = ("voltaje_L3", "voltaje_l3", "v3", "V3")
+
+    tv1 = next((_limpiar_tag_val(info.get(k)) for k in candidatos_1 if _limpiar_tag_val(info.get(k))), "")
+    tv2 = next((_limpiar_tag_val(info.get(k)) for k in candidatos_2 if _limpiar_tag_val(info.get(k))), "")
+    tv3 = next((_limpiar_tag_val(info.get(k)) for k in candidatos_3 if _limpiar_tag_val(info.get(k))), "")
+
+    # 2. Lista o tupla en 'voltajes_l' / 'voltajes' / 'voltaje_l'
+    for clave_lista in ("voltajes_l", "voltajes", "voltaje_l"):
+        arr = info.get(clave_lista)
+        if isinstance(arr, (list, tuple)):
+            if not tv1 and len(arr) > 0:
+                tv1 = _limpiar_tag_val(arr[0])
+            if not tv2 and len(arr) > 1:
+                tv2 = _limpiar_tag_val(arr[1])
+            if not tv3 and len(arr) > 2:
+                tv3 = _limpiar_tag_val(arr[2])
+
+    return tv1, tv2, tv3
 
 
 @st.cache_data(ttl=900)
@@ -6362,11 +6419,8 @@ def _cargar_serie_pozo_30d(
     if not engine:
         return pd.DataFrame()
 
-    def _limpiar(t):
-        return str(t).strip() if t and not pd.isna(t) else ""
-
-    ti1, ti2, ti3 = _limpiar(t_i1), _limpiar(t_i2), _limpiar(t_i3)
-    tv1, tv2, tv3 = _limpiar(t_v1), _limpiar(t_v2), _limpiar(t_v3)
+    ti1, ti2, ti3 = _limpiar_tag_val(t_i1), _limpiar_tag_val(t_i2), _limpiar_tag_val(t_i3)
+    tv1, tv2, tv3 = _limpiar_tag_val(t_v1), _limpiar_tag_val(t_v2), _limpiar_tag_val(t_v3)
 
     tags_unicos = list(dict.fromkeys([t for t in (ti1, ti2, ti3, tv1, tv2, tv3) if t]))
     if not tags_unicos:
@@ -6392,24 +6446,25 @@ def _cargar_serie_pozo_30d(
     if df_h.empty:
         return pd.DataFrame()
 
+    df_h["tag_norm"] = df_h["tag"].astype(str).str.strip().str.upper()
     df_h["fecha"] = pd.to_datetime(df_h["fecha"], errors="coerce")
     df_h["valor"] = pd.to_numeric(df_h["valor"], errors="coerce")
-    df_h = df_h.dropna(subset=["tag", "fecha", "valor"])
+    df_h = df_h.dropna(subset=["tag_norm", "fecha", "valor"])
     if df_h.empty:
         return pd.DataFrame()
 
     df_h["minuto"] = df_h["fecha"].dt.floor("1min")
-    piv = df_h.pivot_table(index="minuto", columns="tag", values="valor", aggfunc="mean").sort_index()
+    piv = df_h.pivot_table(index="minuto", columns="tag_norm", values="valor", aggfunc="mean").sort_index()
     if piv.empty:
         return pd.DataFrame()
 
     df_serie = pd.DataFrame(index=piv.index)
-    df_serie["L1 (A)"] = piv[ti1] if ti1 in piv.columns else pd.NA
-    df_serie["L2 (A)"] = piv[ti2] if ti2 in piv.columns else pd.NA
-    df_serie["L3 (A)"] = piv[ti3] if ti3 in piv.columns else pd.NA
-    df_serie["V_L1 (V)"] = piv[tv1] if tv1 in piv.columns else pd.NA
-    df_serie["V_L2 (V)"] = piv[tv2] if tv2 in piv.columns else pd.NA
-    df_serie["V_L3 (V)"] = piv[tv3] if tv3 in piv.columns else pd.NA
+    df_serie["L1 (A)"] = piv[ti1.upper()] if ti1 and ti1.upper() in piv.columns else pd.NA
+    df_serie["L2 (A)"] = piv[ti2.upper()] if ti2 and ti2.upper() in piv.columns else pd.NA
+    df_serie["L3 (A)"] = piv[ti3.upper()] if ti3 and ti3.upper() in piv.columns else pd.NA
+    df_serie["V_L1 (V)"] = piv[tv1.upper()] if tv1 and tv1.upper() in piv.columns else pd.NA
+    df_serie["V_L2 (V)"] = piv[tv2.upper()] if tv2 and tv2.upper() in piv.columns else pd.NA
+    df_serie["V_L3 (V)"] = piv[tv3.upper()] if tv3 and tv3.upper() in piv.columns else pd.NA
     df_serie = df_serie.dropna(how="all")
     if df_serie.empty:
         return pd.DataFrame()
@@ -6455,31 +6510,33 @@ def _cargar_serie_pozo_30d(
 def construir_analisis_corrientes_pozos():
     fn_mapa = globals().get("cargar_mapa_pozos_desde_db")
     if not callable(fn_mapa):
-        return pd.DataFrame(), {}, "No se encontró `cargar_mapa_pozos_desde_db` en este punto del script."
+        return pd.DataFrame(), {}, {}, "No se encontró `cargar_mapa_pozos_desde_db` en este punto del script."
 
     mapa_pozos = fn_mapa()
     if not isinstance(mapa_pozos, dict) or not mapa_pozos:
-        return pd.DataFrame(), {}, "`cargar_mapa_pozos_desde_db()` no devolvió pozos."
+        return pd.DataFrame(), {}, {}, "`cargar_mapa_pozos_desde_db()` no devolvió pozos."
 
     fn_scada = globals().get("cargar_datos_scada")
     if not callable(fn_scada):
-        return pd.DataFrame(), {}, "No se encontró `cargar_datos_scada` en este punto del script."
+        return pd.DataFrame(), {}, {}, "No se encontró `cargar_datos_scada` en este punto del script."
 
     tags_pozo = {}
     tags_todos = []
+    pozos_con_tag_volt = 0
+
     for nombre_pozo, info in mapa_pozos.items():
         if not isinstance(info, dict):
             continue
         if str(info.get("bomba") or "").strip() == "Sin telemetria":
             continue
         amps = info.get("amperajes_l") or []
-        t1 = str(amps[0]).strip() if len(amps) > 0 and amps[0] is not None and not pd.isna(amps[0]) else ""
-        t2 = str(amps[1]).strip() if len(amps) > 1 and amps[1] is not None and not pd.isna(amps[1]) else ""
-        t3 = str(amps[2]).strip() if len(amps) > 2 and amps[2] is not None and not pd.isna(amps[2]) else ""
+        t1 = _limpiar_tag_val(amps[0]) if len(amps) > 0 else ""
+        t2 = _limpiar_tag_val(amps[1]) if len(amps) > 1 else ""
+        t3 = _limpiar_tag_val(amps[2]) if len(amps) > 2 else ""
 
-        tv1 = _extraer_tag_campo(info, "voltaje_L1")
-        tv2 = _extraer_tag_campo(info, "voltaje_L2")
-        tv3 = _extraer_tag_campo(info, "voltaje_L3")
+        tv1, tv2, tv3 = _extraer_voltajes_pozo(info)
+        if any((tv1, tv2, tv3)):
+            pozos_con_tag_volt += 1
 
         if any((t1, t2, t3, tv1, tv2, tv3)):
             tags_pozo[str(nombre_pozo)] = (t1, t2, t3, tv1, tv2, tv3)
@@ -6489,7 +6546,7 @@ def construir_analisis_corrientes_pozos():
 
     tags_unicos = list(dict.fromkeys(tags_todos))
     if not tags_unicos:
-        return pd.DataFrame(), {}, "No hay tags de corriente ni voltaje (`voltaje_L1`, `voltaje_L2`, `voltaje_L3`) configurados."
+        return pd.DataFrame(), {}, {}, "No hay tags de corriente ni voltaje (`voltaje_L1`, `voltaje_L2`, `voltaje_L3`) configurados."
 
     mapa_scada = {}
     for i in range(0, len(tags_unicos), 120):
@@ -6499,22 +6556,30 @@ def construir_analisis_corrientes_pozos():
             mapa_scada.update(res_lote)
 
     if not mapa_scada:
-        return pd.DataFrame(), {}, "`cargar_datos_scada` no devolvió lecturas."
+        return pd.DataFrame(), {}, {}, "`cargar_datos_scada` no devolvió lecturas."
+
+    idx_scada = _indexar_scada_normalizado(mapa_scada)
 
     df_30d_ref = _cargar_referencia_hace_30d_lotes(tuple(tags_unicos))
-    mapa_30d = dict(zip(df_30d_ref["tag"], df_30d_ref["valor"])) if not df_30d_ref.empty else {}
+    mapa_30d = {}
+    if not df_30d_ref.empty:
+        for _, r30 in df_30d_ref.iterrows():
+            tk = str(r30["tag"]).strip()
+            mapa_30d[tk] = r30["valor"]
+            mapa_30d.setdefault(tk.upper(), r30["valor"])
 
     registros = []
     meta_pozos = {}
+    pozos_con_lectura_volt = 0
 
     for nombre_pozo, (t1, t2, t3, tv1, tv2, tv3) in tags_pozo.items():
-        i1, f1, ok1 = _desempaquetar_scada(mapa_scada.get(t1))
-        i2, f2, ok2 = _desempaquetar_scada(mapa_scada.get(t2))
-        i3, f3, ok3 = _desempaquetar_scada(mapa_scada.get(t3))
+        i1, f1, ok1 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, t1))
+        i2, f2, ok2 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, t2))
+        i3, f3, ok3 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, t3))
 
-        v1, fv1, okv1 = _desempaquetar_scada(mapa_scada.get(tv1))
-        v2, fv2, okv2 = _desempaquetar_scada(mapa_scada.get(tv2))
-        v3, fv3, okv3 = _desempaquetar_scada(mapa_scada.get(tv3))
+        v1, fv1, okv1 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, tv1))
+        v2, fv2, okv2 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, tv2))
+        v3, fv3, okv3 = _desempaquetar_scada(_buscar_lectura_scada(mapa_scada, idx_scada, tv3))
 
         if not (ok1 or ok2 or ok3):
             continue
@@ -6524,8 +6589,9 @@ def construir_analisis_corrientes_pozos():
         i_prom, max_desv_i, di_actual = _calcular_desbalance_3fases(i1, i2, i3)
         rango_txt, interpretacion, color_hex = _clasificar_desbalance_corriente(di_actual)
 
-        tiene_voltaje = any((okv1, okv2, okv3)) and ((v1 + v2 + v3) > 0.0)
+        tiene_voltaje = any((okv1, okv2, okv3))
         if tiene_voltaje:
+            pozos_con_lectura_volt += 1
             v_prom, max_desv_v, dv_actual = _calcular_desbalance_3fases(v1, v2, v3)
             _, estado_volt_txt, _ = _clasificar_desbalance_voltaje(dv_actual)
             fase_critica_v = _fase_mayor_desviacion(v1, v2, v3, v_prom, etiquetas=("V_L1", "V_L2", "V_L3"))
@@ -6542,21 +6608,22 @@ def construir_analisis_corrientes_pozos():
         fecha_lectura = next((f for f in (f1, f2, f3, fv1, fv2, fv3) if f and f != "N/A"), "N/A")
         fase_critica_i = _fase_mayor_desviacion(i1, i2, i3, i_prom, etiquetas=("L1", "L2", "L3"))
 
-        di_30d = None
-        if t1 in mapa_30d and t2 in mapa_30d and t3 in mapa_30d:
-            _, _, di_30d = _calcular_desbalance_3fases(
-                float(mapa_30d[t1]),
-                float(mapa_30d[t2]),
-                float(mapa_30d[t3]),
-            )
+        def _val_30d(tag_str):
+            if not tag_str:
+                return None
+            if tag_str in mapa_30d:
+                return mapa_30d[tag_str]
+            return mapa_30d.get(tag_str.upper())
 
+        r30_i1, r30_i2, r30_i3 = _val_30d(t1), _val_30d(t2), _val_30d(t3)
+        di_30d = None
+        if r30_i1 is not None and r30_i2 is not None and r30_i3 is not None:
+            _, _, di_30d = _calcular_desbalance_3fases(float(r30_i1), float(r30_i2), float(r30_i3))
+
+        r30_v1, r30_v2, r30_v3 = _val_30d(tv1), _val_30d(tv2), _val_30d(tv3)
         dv_30d = None
-        if tv1 in mapa_30d and tv2 in mapa_30d and tv3 in mapa_30d:
-            _, _, dv_30d = _calcular_desbalance_3fases(
-                float(mapa_30d[tv1]),
-                float(mapa_30d[tv2]),
-                float(mapa_30d[tv3]),
-            )
+        if r30_v1 is not None and r30_v2 is not None and r30_v3 is not None:
+            _, _, dv_30d = _calcular_desbalance_3fases(float(r30_v1), float(r30_v2), float(r30_v3))
 
         tendencia_txt, _ = _clasificar_tendencia_30d(di_actual, di_30d)
 
@@ -6598,9 +6665,9 @@ def construir_analisis_corrientes_pozos():
 
         registros.append({
             "Pozo": nombre_pozo,
+            "Diagnóstico": diagnostico_corto,
             "D_I (%)": round(float(di_actual), 2),
             "D_V (%)": round(float(dv_actual), 2) if tiene_voltaje else pd.NA,
-            "Diagnóstico": diagnostico_corto,
             "Hace 30 días D_I (%)": round(float(di_30d), 2) if di_30d is not None else pd.NA,
             "Hace 30 días D_V (%)": round(float(dv_30d), 2) if dv_30d is not None else pd.NA,
             "Tendencia": tendencia_txt,
@@ -6646,17 +6713,28 @@ def construir_analisis_corrientes_pozos():
                 df_out[c_num] = pd.to_numeric(df_out[c_num], errors="coerce").round(2)
         df_out = df_out.sort_values(by=["D_I (%)", "D_V (%)"], ascending=[False, False]).reset_index(drop=True)
 
-    return df_out, meta_pozos, ""
+    diag_info = {
+        "pozos_con_tag_volt": pozos_con_tag_volt,
+        "pozos_con_lectura_volt": pozos_con_lectura_volt,
+    }
+    return df_out, meta_pozos, diag_info, ""
 
 
 def render_pestana_energetico():
     st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
 
-    df_energ, meta_pozos, motivo_vacio = construir_analisis_corrientes_pozos()
+    df_energ, meta_pozos, diag_info, motivo_vacio = construir_analisis_corrientes_pozos()
 
     if df_energ.empty or not meta_pozos:
         st.warning(motivo_vacio or "No hay pozos encendidos con lecturas activas de corriente y voltaje en este momento.")
         return
+
+    if diag_info.get("pozos_con_lectura_volt", 0) == 0:
+        st.warning(
+            f"Pozos con tags de voltaje detectados en `mapa_pozos`: **{diag_info.get('pozos_con_tag_volt', 0)}** | "
+            f"Pozos con lectura activa devuelta por SCADA: **0**. "
+            "Si `pozos_con_tag_volt` es 0, `cargar_mapa_pozos_desde_db()` no está pasando `voltaje_L1`, `voltaje_L2` y `voltaje_L3` dentro del diccionario de cada pozo."
+        )
 
     dv_validos = df_energ["D_V (%)"].dropna()
     k1, k2, k3, k4, k5 = st.columns(5)
@@ -6709,6 +6787,15 @@ def render_pestana_energetico():
     df_vista["D_V Texto"] = df_vista["D_V (%)"].apply(
         lambda x: f"{float(x):.2f}%" if pd.notna(x) else "N/A"
     )
+    for col_v_txt, col_v_num in (
+        ("V_L1 Texto", "V_L1 (V)"),
+        ("V_L2 Texto", "V_L2 (V)"),
+        ("V_L3 Texto", "V_L3 (V)"),
+        ("V_prom Texto", "V_prom (V)"),
+    ):
+        df_vista[col_v_txt] = df_vista[col_v_num].apply(
+            lambda x: f"{float(x):.2f}" if pd.notna(x) else "N/A"
+        )
 
     mapa_colores_grafica = {
         "0–3 % (Normal)": "#00FF00",
@@ -6730,10 +6817,10 @@ def render_pestana_energetico():
             "I2 (A)",
             "I3 (A)",
             "I_prom (A)",
-            "V_L1 (V)",
-            "V_L2 (V)",
-            "V_L3 (V)",
-            "V_prom (V)",
+            "V_L1 Texto",
+            "V_L2 Texto",
+            "V_L3 Texto",
+            "V_prom Texto",
             "Hace 30d I Texto",
             "Tendencia",
             "Última Lectura",
@@ -6893,8 +6980,8 @@ def render_pestana_energetico():
                 subplot_titles=(
                     f"Corrientes por Fase (L1, L2, L3) — {pozo_elegido}",
                     f"Voltajes por Fase (voltaje_L1, voltaje_L2, voltaje_L3) — {pozo_elegido}",
-                    f"Evolución del Desbalance de Corriente D_I (%) — Últimos 30 Días",
-                    f"Evolución del Desbalance de Voltaje D_V (%) — Últimos 30 Días",
+                    "Evolución del Desbalance de Corriente D_I (%) — Últimos 30 Días",
+                    "Evolución del Desbalance de Voltaje D_V (%) — Últimos 30 Días",
                 ),
                 row_heights=[0.26, 0.26, 0.24, 0.24],
             )
