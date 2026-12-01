@@ -6306,6 +6306,7 @@ def _detectar_bajones_cfe(df_hist: pd.DataFrame, caida_min_pct: float = 15.0) ->
         "min_voltaje_v": 0,
         "max_caida_pct": 0.0,
         "fechas_resumen": [],
+        "hay_cero_v": False,
     }
     if df_hist is None or df_hist.empty:
         return resultado
@@ -6383,23 +6384,118 @@ def _detectar_bajones_cfe(df_hist: pd.DataFrame, caida_min_pct: float = 15.0) ->
         rango_f = fi if fi == ff else f"{fi} a {ff}"
         fechas_txt.append(f"{rango_f} (mín. {ev['min_v']} V, -{ev['caida_pct']:.1f}%)")
 
+    min_v_all = min(e["min_v"] for e in eventos)
     resultado["total_bajones"] = len(eventos)
-    resultado["min_voltaje_v"] = min(e["min_v"] for e in eventos)
+    resultado["min_voltaje_v"] = min_v_all
     resultado["max_caida_pct"] = max(e["caida_pct"] for e in eventos)
     resultado["fechas_resumen"] = fechas_txt
+    resultado["hay_cero_v"] = min_v_all <= 0
     return resultado
 
 
-def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, bajones_info: dict, resumen_texto: str) -> bytes:
+def _construir_secciones_informe(pozo_nombre: str, info_p: dict, bajones_info: dict, umbral_bajon_pct: float) -> dict:
+    meses_es = {
+        1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio",
+        7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
+    }
+    ahora = datetime.now()
+    periodo_txt = f"Evaluación de comportamiento eléctrico · Periodo de 30 días · {meses_es.get(ahora.month, '')} {ahora.year}"
+
+    di_val = float(info_p["D_I (%)"])
+    dv_val = float(info_p["D_V (%)"]) if info_p["D_V (%)"] is not None else 0.0
+    tiene_dv = info_p["D_V (%)"] is not None
+    iprom_val = float(info_p["I_prom (A)"])
+    vprom_int = int(round(float(info_p["V_prom (V)"]))) if info_p["V_prom (V)"] is not None else 0
+
+    if di_val > 10.0 or dv_val > 5.0:
+        condicion_badge = "CONDICIÓN CRÍTICA"
+        condicion_color = "#FF4C4C"
+    elif di_val > 5.0 or dv_val > 2.0:
+        condicion_badge = "CONDICIÓN DE ANOMALÍA"
+        condicion_color = "#FF8C00"
+    elif di_val > 3.0 or dv_val > 1.0:
+        condicion_badge = "CONDICIÓN DE ATENCIÓN"
+        condicion_color = "#FFD700"
+    else:
+        condicion_badge = "CONDICIÓN NORMAL"
+        condicion_color = "#00FF00"
+
+    corrientes_fases = {
+        "L1": float(info_p["I1 (A)"]),
+        "L2": float(info_p["I2 (A)"]),
+        "L3": float(info_p["I3 (A)"]),
+    }
+    fase_max_i = max(corrientes_fases, key=corrientes_fases.get)
+    val_max_i = corrientes_fases[fase_max_i]
+
+    if tiene_dv and dv_val <= 1.0:
+        txt_volt_hallazgo = "El equilibrio del voltaje no explica por sí solo esta condición."
+    elif tiene_dv and dv_val > 1.0:
+        txt_volt_hallazgo = f"Se observa además desbalance de voltaje de {dv_val:.2f} %, por lo que debe evaluarse tanto el suministro como el equipo."
+    else:
+        txt_volt_hallazgo = "No se cuenta con lectura activa de voltaje para contrastar la asimetría de corriente."
+
+    hallazgo_diag = (
+        f"La fase {fase_max_i} presenta el mayor consumo de corriente ({val_max_i:.2f} A), "
+        f"con una desviación respecto al promedio de {iprom_val:.2f} A. {txt_volt_hallazgo}"
+    )
+
+    n_baj = int(bajones_info.get("total_bajones", 0))
+    min_vb = int(bajones_info.get("min_voltaje_v", 0))
+    if n_baj > 0:
+        extra_0v = " con registros de hasta 0 V" if bajones_info.get("hay_cero_v") else f" con mínimo de {min_vb} V"
+        calidad_txt = (
+            f"Se identificaron {n_baj} evento(s) con caída de tensión (>= {float(umbral_bajon_pct):.0f} %) "
+            f"durante el periodo analizado{extra_0v}. Se requiere validar si corresponden a interrupciones reales o pérdidas de medición."
+        )
+    else:
+        calidad_txt = (
+            f"No se identificaron eventos de caída de tensión por encima del umbral configurado "
+            f"({float(umbral_bajon_pct):.0f} %) durante el periodo analizado."
+        )
+
+    acciones = [
+        "Inspeccionar conexiones, terminales y contactores.",
+        "Verificar el arrancador y las protecciones eléctricas.",
+        "Realizar pruebas de diagnóstico al motor.",
+        "Verificar la calidad del suministro eléctrico y los eventos históricos.",
+        "Dar seguimiento al desbalance de corriente.",
+    ]
+
+    dv_texto_concl = f"{dv_val:.2f} %" if tiene_dv else "N/A"
+    conclusion_txt = (
+        f"El pozo {pozo_nombre} presenta una anomalía de desbalance de corriente ({di_val:.2f} %), "
+        f"frente a un desbalance de voltaje de {dv_texto_concl} en la medición actual. "
+        f"Se recomienda realizar una inspección electromecánica prioritaria para identificar el origen de la anomalía "
+        f"y reducir el riesgo de interrupciones operativas y daños al equipo."
+    )
+
+    return {
+        "periodo_txt": periodo_txt,
+        "condicion_badge": condicion_badge,
+        "condicion_color": condicion_color,
+        "di_str": f"{di_val:.2f}%",
+        "dv_str": f"{dv_val:.2f}%" if tiene_dv else "N/A",
+        "iprom_str": f"{iprom_val:.2f} A",
+        "vprom_str": f"{vprom_int} V" if tiene_dv else "N/A",
+        "l1_val": corrientes_fases["L1"],
+        "l2_val": corrientes_fases["L2"],
+        "l3_val": corrientes_fases["L3"],
+        "fase_max_i": fase_max_i,
+        "hallazgo_diag": hallazgo_diag,
+        "n_baj": n_baj,
+        "calidad_txt": calidad_txt,
+        "acciones": acciones,
+        "conclusion_txt": conclusion_txt,
+        "fuente_txt": "Fuente: Sistema SCADA Elutions Control Maestro · Registros históricos de variables eléctricas.",
+    }
+
+
+def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, sec: dict, bajones_info: dict) -> bytes:
     fecha_emision = datetime.now().strftime("%d/%m/%Y %H:%M")
-    v1_str = f"{int(round(info_p['V_L1 (V)']))} V"
-    v2_str = f"{int(round(info_p['V_L2 (V)']))} V"
-    v3_str = f"{int(round(info_p['V_L3 (V)']))} V"
-    vprom_str = f"{int(round(info_p['V_prom (V)']))} V"
-    dv_str = f"{info_p['D_V (%)']:.2f}%" if info_p["D_V (%)"] is not None else "N/A"
-    n_bajones = int(bajones_info.get("total_bajones", 0))
-    min_v_bajon = int(bajones_info.get("min_voltaje_v", 0))
-    eventos_txt = bajones_info.get("fechas_resumen") or ["Sin bajones registrados en la ventana evaluada."]
+    v1_str = f"{int(round(float(info_p['V_L1 (V)'])))} V" if info_p["D_V (%)"] is not None else "N/A"
+    v2_str = f"{int(round(float(info_p['V_L2 (V)'])))} V" if info_p["D_V (%)"] is not None else "N/A"
+    v3_str = f"{int(round(float(info_p['V_L3 (V)'])))} V" if info_p["D_V (%)"] is not None else "N/A"
 
     try:
         from reportlab.lib import colors
@@ -6408,88 +6504,121 @@ def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, bajones_info:
         from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
         buf = io.BytesIO()
-        doc = SimpleDocTemplate(buf, pagesize=letter, topMargin=36, bottomMargin=36, leftMargin=40, rightMargin=40)
+        doc = SimpleDocTemplate(
+            buf,
+            pagesize=letter,
+            topMargin=32,
+            bottomMargin=32,
+            leftMargin=36,
+            rightMargin=36,
+        )
         styles = getSampleStyleSheet()
-        titulo_style = ParagraphStyle(
-            "TituloEjecutivo",
-            parent=styles["Heading1"],
-            fontSize=16,
-            textColor=colors.HexColor("#0B2545"),
-            spaceAfter=6,
-        )
-        sub_style = ParagraphStyle(
-            "SubEjecutivo",
-            parent=styles["Normal"],
-            fontSize=9,
-            textColor=colors.HexColor("#4A5568"),
-            spaceAfter=14,
-        )
-        sec_style = ParagraphStyle(
-            "SecEjecutivo",
-            parent=styles["Heading2"],
-            fontSize=11,
-            textColor=colors.HexColor("#0B2545"),
-            spaceBefore=10,
-            spaceAfter=4,
-        )
-        cuerpo_style = ParagraphStyle(
-            "CuerpoEjecutivo",
-            parent=styles["Normal"],
-            fontSize=10,
-            leading=14,
-            textColor=colors.HexColor("#1A202C"),
-            spaceAfter=8,
-        )
+
+        st_kicker = ParagraphStyle("Kicker", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#1D4ED8"), spaceAfter=2)
+        st_badge = ParagraphStyle("Badge", parent=styles["Normal"], fontSize=9, textColor=colors.HexColor("#B91C1C"), spaceAfter=4)
+        st_title = ParagraphStyle("TitlePozo", parent=styles["Heading1"], fontSize=18, textColor=colors.HexColor("#0F172A"), spaceAfter=2)
+        st_sub = ParagraphStyle("SubPozo", parent=styles["Normal"], fontSize=9, textColor=colors.HexColor("#475569"), spaceAfter=12)
+        st_h2 = ParagraphStyle("SecH2", parent=styles["Heading2"], fontSize=11, textColor=colors.HexColor("#0F172A"), spaceBefore=10, spaceAfter=4)
+        st_body = ParagraphStyle("BodyExec", parent=styles["Normal"], fontSize=9.5, leading=13.5, textColor=colors.HexColor("#1E293B"), spaceAfter=6)
+        st_foot = ParagraphStyle("FootExec", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#64748B"), spaceBefore=12)
 
         story = [
-            Paragraph(f"Informe Ejecutivo Eléctrico — Pozo {pozo_nombre}", titulo_style),
-            Paragraph(f"Emitido: {fecha_emision} | Última lectura SCADA: {info_p['Última Lectura']}", sub_style),
-            Paragraph("1. Situación General y Diagnóstico", sec_style),
-            Paragraph(resumen_texto, cuerpo_style),
-            Paragraph("2. Indicadores Clave Actuales y Calidad de Suministro (CFE)", sec_style),
+            Paragraph("MONITOREO ELECTROMECÁNICO", st_kicker),
+            Paragraph(sec["condicion_badge"], st_badge),
+            Paragraph(f"POZO {pozo_nombre}", st_title),
+            Paragraph(f"{sec['periodo_txt']} · Emitido: {fecha_emision}", st_sub),
+            Paragraph("1. RESUMEN DEL ESTADO OPERATIVO", st_h2),
         ]
 
-        tabla_datos = [
-            ["Indicador", "Valor Actual", "Indicador", "Valor Actual"],
-            ["Desbalance Corriente (D_I)", f"{info_p['D_I (%)']:.2f}%", "Desbalance Voltaje (D_V)", dv_str],
-            ["Corrientes L1 / L2 / L3", f"{info_p['I1 (A)']:.2f} / {info_p['I2 (A)']:.2f} / {info_p['I3 (A)']:.2f} A", "Voltajes V_L1 / V_L2 / V_L3", f"{v1_str} / {v2_str} / {v3_str}"],
-            ["Corriente Promedio", f"{info_p['I_prom (A)']:.2f} A", "Voltaje Promedio", vprom_str],
-            ["Bajones de Energía CFE", f"{n_bajones} eventos", "Mínimo Registrado en Bajón", f"{min_v_bajon} V" if n_bajones > 0 else "N/A"],
-        ]
-        t = Table(tabla_datos, colWidths=[135, 125, 135, 135])
-        t.setStyle(
+        t_resumen = Table(
+            [
+                ["Desbalance de corriente", "Desbalance de voltaje", "Corriente promedio", "Voltaje promedio"],
+                [sec["di_str"], sec["dv_str"], sec["iprom_str"], sec["vprom_str"]],
+            ],
+            colWidths=[135, 135, 135, 135],
+        )
+        t_resumen.setStyle(
             TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0B2545")),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F172A")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, -1), 9),
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E0")),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F7FAFC")]),
+                ("FONTSIZE", (0, 0), (-1, 0), 8.5),
+                ("FONTNAME", (0, 1), (-1, 1), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 1), (-1, 1), 11),
+                ("TEXTCOLOR", (0, 1), (0, 1), colors.HexColor("#DC2626")),
+                ("TEXTCOLOR", (1, 1), (-1, 1), colors.HexColor("#0F172A")),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F8FAFC")),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("PADDING", (0, 0), (-1, -1), 6),
             ])
         )
-        story.append(t)
-        story.append(Spacer(1, 10))
-        story.append(Paragraph("3. Detalle de Bajones de Tensión Detectados", sec_style))
-        for item in eventos_txt:
-            story.append(Paragraph(f"• {item}", cuerpo_style))
+        story.append(t_resumen)
+
+        story.append(Paragraph("2. PRINCIPAL HALLAZGO", st_h2))
+        t_amps = Table(
+            [
+                ["Fase", "Corriente (Amperes)", "Voltaje de referencia"],
+                ["L1", f"{sec['l1_val']:.2f} A", v1_str],
+                ["L2", f"{sec['l2_val']:.2f} A", v2_str],
+                ["L3", f"{sec['l3_val']:.2f} A", v3_str],
+            ],
+            colWidths=[120, 210, 210],
+        )
+        t_amps.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E293B")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, -1), 9),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("PADDING", (0, 0), (-1, -1), 5),
+            ])
+        )
+        story.append(t_amps)
+        story.append(Spacer(1, 6))
+        story.append(Paragraph(f"<b>Diagnóstico:</b> {sec['hallazgo_diag']}", st_body))
+
+        story.append(Paragraph("3. CALIDAD DEL SUMINISTRO ELÉCTRICO", st_h2))
+        story.append(Paragraph(f"<b>Eventos de caída de tensión: {sec['n_baj']}</b>", st_body))
+        story.append(Paragraph(sec["calidad_txt"], st_body))
+        for ev_txt in bajones_info.get("fechas_resumen") or []:
+            story.append(Paragraph(f"• {ev_txt}", st_body))
+
+        story.append(Paragraph("4. DICTAMEN Y ACCIONES RECOMENDADAS", st_h2))
+        story.append(Paragraph("<b>PRIORIDAD ALTA DE INSPECCIÓN</b>", st_body))
+        for idx_acc, acc_txt in enumerate(sec["acciones"], start=1):
+            story.append(Paragraph(f"{idx_acc}. {acc_txt}", st_body))
+
+        story.append(Paragraph("5. CONCLUSIÓN EJECUTIVA", st_h2))
+        story.append(Paragraph(sec["conclusion_txt"], st_body))
+        story.append(Paragraph(sec["fuente_txt"], st_foot))
 
         doc.build(story)
         return buf.getvalue()
     except Exception:
-        lineas = [
-            f"Informe Ejecutivo Electrico - Pozo {pozo_nombre}",
-            f"Fecha emision: {fecha_emision}",
-            f"Diagnostico: {info_p['Diagnóstico']}",
-            f"D_I: {info_p['D_I (%)']:.2f}% | D_V: {dv_str}",
-            f"Corrientes L1/L2/L3: {info_p['I1 (A)']:.2f} / {info_p['I2 (A)']:.2f} / {info_p['I3 (A)']:.2f} A",
-            f"Voltajes V_L1/V_L2/V_L3: {v1_str} / {v2_str} / {v3_str} (Prom: {vprom_str})",
-            f"Bajones de energia CFE: {n_bajones}",
-            resumen_texto,
-        ]
-        cuerpo_pdf = "\n".join(lineas).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        stream_content = f"BT /F1 10 Tf 40 740 Td 14 TL ({cuerpo_pdf}) Tj ET"
+        # PDF válido y legible en varias líneas si reportlab no está disponible
+        texto_plano = (
+            f"MONITOREO ELECTROMECANICO - {sec['condicion_badge']}\n"
+            f"POZO {pozo_nombre} ({sec['periodo_txt']})\n"
+            f"1. RESUMEN: D_I={sec['di_str']} | D_V={sec['dv_str']} | I_prom={sec['iprom_str']} | V_prom={sec['vprom_str']}\n"
+            f"2. CORRIENTES: L1={sec['l1_val']:.2f} A | L2={sec['l2_val']:.2f} A | L3={sec['l3_val']:.2f} A\n"
+            f"   Diagnostico: {sec['hallazgo_diag']}\n"
+            f"3. CALIDAD SUMINISTRO: Eventos={sec['n_baj']} - {sec['calidad_txt']}\n"
+            f"4. DICTAMEN: " + " | ".join(f"{i}. {a}" for i, a in enumerate(sec["acciones"], 1)) + "\n"
+            f"5. CONCLUSION: {sec['conclusion_txt']}\n"
+            f"{sec['fuente_txt']}"
+        )
+        lineas_limpias = []
+        for linea in texto_plano.splitlines():
+            for pos in range(0, max(1, len(linea)), 85):
+                seg = linea[pos : pos + 85].replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+                lineas_limpias.append(f"({seg}) Tj T*")
+        stream_content = "BT /F1 9 Tf 36 750 Td 13 TL\n" + "\n".join(lineas_limpias) + "\nET"
         return (
             "%PDF-1.4\n"
             "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
@@ -7215,15 +7344,6 @@ def render_pestana_energetico():
             delta_color="inverse" if bajones_info["total_bajones"] > 0 else "off",
         )
 
-        st.info(f"**Diagnóstico eléctrico:** {info_p['Detalle Diagnóstico']}")
-        st.caption(
-            f"**Corrientes actuales:** L1 = `{info_p['I1 (A)']:.2f} A` | L2 = `{info_p['I2 (A)']:.2f} A` | "
-            f"L3 = `{info_p['I3 (A)']:.2f} A` ({info_p['Fase Mayor Desv. I']}) — "
-            f"**Voltajes actuales:** V_L1 = `{int(round(info_p['V_L1 (V)']))} V` | V_L2 = `{int(round(info_p['V_L2 (V)']))} V` | "
-            f"V_L3 = `{int(round(info_p['V_L3 (V)']))} V` ({info_p['Fase Mayor Desv. V']}) — "
-            f"**Tags I:** `{info_p['Tags I']}` | **Tags V:** `{info_p['Tags V']}` ({info_p['Última Lectura']})"
-        )
-
         if not df_hist_p.empty:
             fig_det = make_subplots(
                 rows=4,
@@ -7363,57 +7483,105 @@ def render_pestana_energetico():
 
             st.plotly_chart(fig_det, use_container_width=True)
 
-        st.markdown("#### 📄 Informe Ejecutivo de Situación del Pozo")
-        n_baj = int(bajones_info["total_bajones"])
-        min_vb = int(bajones_info["min_voltaje_v"])
-        max_cp = float(bajones_info["max_caida_pct"])
-        rango_actual_txt = info_p.get("Rango") or _clasificar_desbalance_corriente(info_p["D_I (%)"])[0]
+        # --- INFORME EJECUTIVO EN LUGAR DE LA TABLA ---
+        sec = _construir_secciones_informe(pozo_elegido, info_p, bajones_info, float(umbral_bajon_pct))
+        max_bar_i = max(sec["l1_val"], sec["l2_val"], sec["l3_val"], 1.0)
+        pct_l1 = min(100.0, (sec["l1_val"] / max_bar_i) * 100.0)
+        pct_l2 = min(100.0, (sec["l2_val"] / max_bar_i) * 100.0)
+        pct_l3 = min(100.0, (sec["l3_val"] / max_bar_i) * 100.0)
 
-        if info_p["D_V (%)"] is not None:
-            resumen_ejecutivo = (
-                f"El pozo **{pozo_elegido}** opera actualmente con corriente promedio de **{info_p['I_prom (A)']:.2f} A** "
-                f"(L1: {info_p['I1 (A)']:.2f} A, L2: {info_p['I2 (A)']:.2f} A, L3: {info_p['I3 (A)']:.2f} A) y un desbalance de corriente "
-                f"de **{info_p['D_I (%)']:.2f}%** ({rango_actual_txt}). En tensión trifásica registra promedio de "
-                f"**{int(round(info_p['V_prom (V)']))} V** (V_L1: {int(round(info_p['V_L1 (V)']))} V, "
-                f"V_L2: {int(round(info_p['V_L2 (V)']))} V, V_L3: {int(round(info_p['V_L3 (V)']))} V) con desbalance de voltaje de "
-                f"**{info_p['D_V (%)']:.2f}%**."
-            )
-        else:
-            resumen_ejecutivo = (
-                f"El pozo **{pozo_elegido}** opera actualmente con corriente promedio de **{info_p['I_prom (A)']:.2f} A** "
-                f"y desbalance de corriente de **{info_p['D_I (%)']:.2f}%** ({rango_actual_txt})."
-            )
+        col_l1 = "#FF4C4C" if sec["fase_max_i"] == "L1" else "#22C55E"
+        col_l2 = "#FF4C4C" if sec["fase_max_i"] == "L2" else "#22C55E"
+        col_l3 = "#FF4C4C" if sec["fase_max_i"] == "L3" else "#22C55E"
 
-        situacion_cfe_txt = (
-            f"Se identificaron **{n_baj} bajones de energía de CFE** en la ventana analizada (caída >= {float(umbral_bajon_pct):.0f}%), "
-            f"alcanzando un mínimo de **{min_vb} V** y caída máxima de **{max_cp:.1f}%**."
-            if n_baj > 0
-            else f"No se detectaron bajones de energía de CFE por encima del umbral configurado ({float(umbral_bajon_pct):.0f}%)."
-        )
+        acciones_html = "".join(f"<li>{acc}</li>" for acc in sec["acciones"])
 
         st.markdown(
             f"""
-            <div style="background-color:#081421; border:1px solid #00d4ff; border-radius:8px; padding:16px; color:#ffffff;">
-                <p style="margin:0 0 8px 0;"><b>Estado y Diagnóstico:</b> {info_p['Diagnóstico']} — {info_p['Detalle Diagnóstico']}</p>
-                <p style="margin:0 0 8px 0;"><b>Situación Operativa:</b> {resumen_ejecutivo}</p>
-                <p style="margin:0 0 8px 0;"><b>Calidad de Suministro (CFE):</b> {situacion_cfe_txt}</p>
-                <p style="margin:0;"><b>Tendencia 30 días:</b> {info_p['Tendencia']} | <b>Fase mayor desv. corriente:</b> {info_p['Fase Mayor Desv. I']} | <b>Fase mayor desv. voltaje:</b> {info_p['Fase Mayor Desv. V']}</p>
+            <div style="background-color:#050a10; border:1px solid #1e293b; border-radius:10px; padding:20px; color:#f8fafc;">
+                <div style="font-size:11px; letter-spacing:1.2px; color:#38bdf8; font-weight:700;">MONITOREO ELECTROMECÁNICO</div>
+                <div style="font-size:12px; letter-spacing:0.8px; color:{sec['condicion_color']}; font-weight:700; margin-top:2px;">{sec['condicion_badge']}</div>
+                <div style="font-size:24px; font-weight:800; color:#ffffff; margin-top:2px;">POZO {pozo_elegido}</div>
+                <div style="font-size:12px; color:#94a3b8; margin-bottom:16px;">{sec['periodo_txt']}</div>
+
+                <div style="font-size:13px; font-weight:700; letter-spacing:0.6px; color:#e2e8f0; border-bottom:1px solid #1e293b; padding-bottom:6px; margin-bottom:12px;">1. RESUMEN DEL ESTADO OPERATIVO</div>
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-bottom:18px;">
+                    <div>
+                        <div style="font-size:22px; font-weight:800; color:#FF4C4C;">{sec['di_str']}</div>
+                        <div style="font-size:12px; color:#cbd5e1;">Desbalance de corriente</div>
+                    </div>
+                    <div>
+                        <div style="font-size:22px; font-weight:800; color:#22C55E;">{sec['dv_str']}</div>
+                        <div style="font-size:12px; color:#cbd5e1;">Desbalance de voltaje</div>
+                    </div>
+                    <div>
+                        <div style="font-size:22px; font-weight:800; color:#ffffff;">{sec['iprom_str']}</div>
+                        <div style="font-size:12px; color:#cbd5e1;">Corriente promedio</div>
+                    </div>
+                    <div>
+                        <div style="font-size:22px; font-weight:800; color:#ffffff;">{sec['vprom_str']}</div>
+                        <div style="font-size:12px; color:#cbd5e1;">Voltaje promedio</div>
+                    </div>
+                </div>
+
+                <div style="font-size:13px; font-weight:700; letter-spacing:0.6px; color:#e2e8f0; border-bottom:1px solid #1e293b; padding-bottom:6px; margin-bottom:10px;">2. PRINCIPAL HALLAZGO</div>
+                <div style="display:flex; justify-content:space-between; font-size:12px; color:#cbd5e1; margin-bottom:8px;">
+                    <b>Distribución de corriente</b>
+                    <span>Amperes</span>
+                </div>
+
+                <div style="margin-bottom:8px;">
+                    <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:3px;">
+                        <b>L1</b><b>{sec['l1_val']:.2f} A</b>
+                    </div>
+                    <div style="background:#1e293b; height:8px; border-radius:999px; overflow:hidden;">
+                        <div style="width:{pct_l1:.1f}%; background:{col_l1}; height:100%;"></div>
+                    </div>
+                </div>
+
+                <div style="margin-bottom:8px;">
+                    <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:3px;">
+                        <b>L2</b><b>{sec['l2_val']:.2f} A</b>
+                    </div>
+                    <div style="background:#1e293b; height:8px; border-radius:999px; overflow:hidden;">
+                        <div style="width:{pct_l2:.1f}%; background:{col_l2}; height:100%;"></div>
+                    </div>
+                </div>
+
+                <div style="margin-bottom:12px;">
+                    <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:3px;">
+                        <b>L3</b><b>{sec['l3_val']:.2f} A</b>
+                    </div>
+                    <div style="background:#1e293b; height:8px; border-radius:999px; overflow:hidden;">
+                        <div style="width:{pct_l3:.1f}%; background:{col_l3}; height:100%;"></div>
+                    </div>
+                </div>
+
+                <div style="font-size:12px; color:#e2e8f0; margin-bottom:18px;">
+                    <b>Diagnóstico:</b> {sec['hallazgo_diag']}
+                </div>
+
+                <div style="font-size:13px; font-weight:700; letter-spacing:0.6px; color:#e2e8f0; border-bottom:1px solid #1e293b; padding-bottom:6px; margin-bottom:10px;">3. CALIDAD DEL SUMINISTRO ELÉCTRICO</div>
+                <div style="font-size:12px; font-weight:700; color:#ffffff; margin-bottom:4px;">Eventos de caída de tensión</div>
+                <div style="font-size:22px; font-weight:800; color:#38bdf8; margin-bottom:6px;">{sec['n_baj']}</div>
+                <div style="font-size:12px; color:#cbd5e1; margin-bottom:18px;">{sec['calidad_txt']}</div>
+
+                <div style="font-size:13px; font-weight:700; letter-spacing:0.6px; color:#e2e8f0; border-bottom:1px solid #1e293b; padding-bottom:6px; margin-bottom:10px;">4. DICTAMEN Y ACCIONES RECOMENDADAS</div>
+                <div style="font-size:11px; font-weight:700; letter-spacing:0.6px; color:#FF4C4C; margin-bottom:6px;">PRIORIDAD ALTA DE INSPECCIÓN</div>
+                <ol style="margin:0 0 18px 18px; padding:0; font-size:12px; color:#e2e8f0; line-height:1.6;">
+                    {acciones_html}
+                </ol>
+
+                <div style="font-size:13px; font-weight:700; letter-spacing:0.6px; color:#e2e8f0; border-bottom:1px solid #1e293b; padding-bottom:6px; margin-bottom:10px;">5. CONCLUSIÓN EJECUTIVA</div>
+                <div style="font-size:12px; color:#f1f5f9; line-height:1.55; margin-bottom:14px;">{sec['conclusion_txt']}</div>
+
+                <div style="font-size:11px; color:#94a3b8; border-top:1px solid #1e293b; padding-top:8px;">{sec['fuente_txt']}</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-        if bajones_info["fechas_resumen"]:
-            st.markdown("**Eventos de bajón de voltaje detectados:**")
-            for ev_txt in bajones_info["fechas_resumen"]:
-                st.markdown(f"- {ev_txt}")
-
-        pdf_bytes = _generar_pdf_informe_ejecutivo(
-            pozo_nombre=pozo_elegido,
-            info_p=info_p,
-            bajones_info=bajones_info,
-            resumen_texto=f"{info_p['Diagnóstico']}: {resumen_ejecutivo.replace('**', '')} {situacion_cfe_txt.replace('**', '')}",
-        )
+        pdf_bytes = _generar_pdf_informe_ejecutivo(pozo_elegido, info_p, sec, bajones_info)
         st.download_button(
             label="📥 Descargar Informe Ejecutivo en PDF",
             data=pdf_bytes,
