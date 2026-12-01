@@ -6229,6 +6229,7 @@ def _obtener_engine_scada():
 
 @st.cache_data(ttl=900)
 def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
+    """Consulta en lotes las lecturas cercanas a hace 30 días (entre 25 y 35 días atrás) en vfitagnumhistory."""
     if not tags_tuple:
         return pd.DataFrame()
 
@@ -6270,6 +6271,7 @@ def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
     df_all = pd.concat(frames, ignore_index=True)
     target_30d = datetime.now() - timedelta(days=30)
     df_all["diff_30d"] = (df_all["fecha"] - target_30d).abs()
+    # Conserva por tag la lectura más cercana al día -30
     df_cerca = (
         df_all.sort_values("diff_30d")
         .groupby("tag", as_index=False)
@@ -6280,6 +6282,7 @@ def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
 
 @st.cache_data(ttl=900)
 def _cargar_serie_pozo_30d(t1: str, t2: str, t3: str) -> pd.DataFrame:
+    """Carga en una sola consulta por lotes el histórico de 30 días de las 3 fases de un pozo."""
     engine = _obtener_engine_scada()
     if not engine:
         return pd.DataFrame()
@@ -6312,6 +6315,7 @@ def _cargar_serie_pozo_30d(t1: str, t2: str, t3: str) -> pd.DataFrame:
     if df_h.empty:
         return pd.DataFrame()
 
+    # Agrupa por minuto para reducir ruido de marcas de tiempo distintas en L1/L2/L3
     df_h["minuto"] = df_h["fecha"].dt.floor("1min")
     piv = df_h.pivot_table(index="minuto", columns="tag", values="valor", aggfunc="mean").sort_index()
     if piv.empty:
@@ -6402,6 +6406,7 @@ def construir_analisis_corrientes_pozos():
         i2, f2, ok2 = _desempaquetar_scada(mapa_scada.get(t2))
         i3, f3, ok3 = _desempaquetar_scada(mapa_scada.get(t3))
 
+        # Excluir pozos apagados
         if not (ok1 or ok2 or ok3):
             continue
         if i1 <= 0.5 and i2 <= 0.5 and i3 <= 0.5:
@@ -6470,16 +6475,14 @@ def construir_analisis_corrientes_pozos():
     return df_out, meta_pozos, ""
 
 
-def _renderizar_pestana_4_analisis_energetico():
-    """Renderiza exclusivamente el contenido de la Pestaña 4 dentro de su propio contexto."""
-    st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos Encendidos (L1 / L2 / L3)")
+# --- PESTAÑA 4: ANÁLISIS ENERGÉTICO DE CORRIENTES DE POZOS ---
+st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos Encendidos (L1 / L2 / L3)")
 
-    df_energ, meta_pozos, motivo_vacio = construir_analisis_corrientes_pozos()
+df_energ, meta_pozos, motivo_vacio = construir_analisis_corrientes_pozos()
 
-    if df_energ.empty or not meta_pozos:
-        st.warning(motivo_vacio or "No hay pozos encendidos con lecturas activas de corriente en este momento.")
-        return
-
+if df_energ.empty or not meta_pozos:
+    st.warning(motivo_vacio or "No hay pozos encendidos con lecturas activas de corriente en este momento.")
+else:
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Pozos Encendidos", len(df_energ))
     k2.metric("Normal (0–3%)", int((df_energ["D_I (%)"] <= 3.0).sum()))
@@ -6499,10 +6502,9 @@ def _renderizar_pestana_4_analisis_energetico():
             "Filtrar por clasificación de desbalance (D_I)",
             opciones_rango,
             default=opciones_rango,
-            key="p4_filtro_rango",
         )
     with c_fil2:
-        solo_con_desbalance = st.toggle("Solo D_I > 3 %", value=False, key="p4_solo_desbalance")
+        solo_con_desbalance = st.toggle("Solo D_I > 3 %", value=False)
 
     df_vista = df_energ[df_energ["Rango"].isin(seleccion_rango)].copy()
     if solo_con_desbalance:
@@ -6571,7 +6573,7 @@ def _renderizar_pestana_4_analisis_energetico():
         ),
         xaxis=dict(tickangle=-45),
     )
-    st.plotly_chart(fig_di, use_container_width=True, key="p4_fig_di")
+    st.plotly_chart(fig_di, use_container_width=True)
 
     def _pintar_rango(row):
         bg = row["_color"]
@@ -6614,18 +6616,14 @@ def _renderizar_pestana_4_analisis_energetico():
         column_config={"_color": None},
         use_container_width=True,
         hide_index=True,
-        key="p4_tabla_resumen",
     )
 
+    # --- DETALLE E HISTÓRICO INDIVIDUAL POR POZO (BAJO DEMANDA) ---
     st.divider()
     st.markdown("#### 🔍 Análisis Individual e Histórico (30 Días) por Pozo")
 
     lista_pozos_sel = df_energ["Pozo"].tolist()
-    pozo_elegido = st.selectbox(
-        "Selecciona un pozo para ver su comportamiento detallado",
-        options=lista_pozos_sel,
-        key="p4_selector_pozo",
-    )
+    pozo_elegido = st.selectbox("Selecciona un pozo para ver su comportamiento detallado", options=lista_pozos_sel)
 
     if pozo_elegido and pozo_elegido in meta_pozos:
         datos_p = meta_pozos[pozo_elegido]
@@ -6728,7 +6726,7 @@ def _renderizar_pestana_4_analisis_energetico():
             fig_det.update_yaxes(title_text="Desbalance (%)", row=2, col=1)
             fig_det.update_xaxes(title_text="Fecha / Hora", row=2, col=1)
 
-            st.plotly_chart(fig_det, use_container_width=True, key="p4_fig_det")
+            st.plotly_chart(fig_det, use_container_width=True)
 
             st.dataframe(
                 df_hist_p.sort_values("fecha", ascending=False)
@@ -6744,7 +6742,6 @@ def _renderizar_pestana_4_analisis_energetico():
                 .set_properties(**{"text-align": "center"}),
                 use_container_width=True,
                 hide_index=True,
-                key="p4_tabla_historico",
             )
         else:
             st.info(f"No se encontraron registros históricos en `vfitagnumhistory` para los tags de `{pozo_elegido}`.")
