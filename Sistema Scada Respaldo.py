@@ -6233,16 +6233,12 @@ def construir_analisis_corrientes_pozos():
         i2, f2, ok2 = _desempaquetar_scada(mapa_scada.get(t2))
         i3, f3, ok3 = _desempaquetar_scada(mapa_scada.get(t3))
 
-        # Excluir pozos apagados (sin corriente activa en ninguna de las tres fases)
         if not (ok1 or ok2 or ok3):
             continue
         if i1 <= 0.5 and i2 <= 0.5 and i3 <= 0.5:
             continue
 
-        # A. Corriente promedio de las tres fases
         i_prom = (i1 + i2 + i3) / 3.0
-
-        # B. Desbalance de corriente (%)
         max_desv_abs = max(abs(i1 - i_prom), abs(i2 - i_prom), abs(i3 - i_prom))
         di_pct = (max_desv_abs / i_prom) * 100.0 if i_prom > 0 else 0.0
 
@@ -6251,12 +6247,12 @@ def construir_analisis_corrientes_pozos():
 
         registros.append({
             "Pozo": str(nombre_pozo),
-            "I1 (A)": round(i1, 2),
-            "I2 (A)": round(i2, 2),
-            "I3 (A)": round(i3, 2),
-            "I_prom (A)": round(i_prom, 2),
-            "Desv. Máx (A)": round(max_desv_abs, 2),
-            "D_I (%)": round(di_pct, 2),
+            "I1 (A)": round(float(i1), 2),
+            "I2 (A)": round(float(i2), 2),
+            "I3 (A)": round(float(i3), 2),
+            "I_prom (A)": round(float(i_prom), 2),
+            "Desv. Máx (A)": round(float(max_desv_abs), 2),
+            "D_I (%)": round(float(di_pct), 2),
             "Interpretación": interpretacion,
             "Rango": rango_txt,
             "Última Lectura": fecha_lectura,
@@ -6265,6 +6261,9 @@ def construir_analisis_corrientes_pozos():
 
     df_out = pd.DataFrame(registros)
     if not df_out.empty:
+        cols_num_2d = ["I1 (A)", "I2 (A)", "I3 (A)", "I_prom (A)", "Desv. Máx (A)", "D_I (%)"]
+        for c_num in cols_num_2d:
+            df_out[c_num] = pd.to_numeric(df_out[c_num], errors="coerce").round(2)
         df_out = df_out.sort_values(by="D_I (%)", ascending=False).reset_index(drop=True)
     return df_out, ""
 
@@ -6306,7 +6305,16 @@ else:
         y="D_I (%)",
         color="Rango",
         color_discrete_map=mapa_colores_grafica,
-        hover_data=["I1 (A)", "I2 (A)", "I3 (A)", "I_prom (A)", "Desv. Máx (A)", "Interpretación", "Última Lectura"],
+        hover_data={
+            "I1 (A)": ":.2f",
+            "I2 (A)": ":.2f",
+            "I3 (A)": ":.2f",
+            "I_prom (A)": ":.2f",
+            "Desv. Máx (A)": ":.2f",
+            "D_I (%)": ":.2f",
+            "Interpretación": True,
+            "Última Lectura": True,
+        },
         title="Desbalance de Corriente D_I (%) por Pozo Encendido",
     )
     fig_di.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", annotation_text="3% Atención")
@@ -6319,6 +6327,7 @@ else:
         xaxis_title="Pozo",
         yaxis_title="Desbalance D_I (%)",
     )
+    fig_di.update_traces(hovertemplate="%{y:.2f}%<extra></extra>")
     st.plotly_chart(fig_di, use_container_width=True)
 
     def _pintar_rango(row):
@@ -6340,8 +6349,21 @@ else:
         "Rango",
         "Última Lectura",
     ]
+    formato_2_decimales = {
+        "I1 (A)": "{:.2f}",
+        "I2 (A)": "{:.2f}",
+        "I3 (A)": "{:.2f}",
+        "I_prom (A)": "{:.2f}",
+        "Desv. Máx (A)": "{:.2f}",
+        "D_I (%)": "{:.2f}",
+    }
+
     st.dataframe(
-        df_vista[cols_tabla + ["_color"]].style.apply(_pintar_rango, axis=1).set_properties(**{"text-align": "center"}),
+        df_vista[cols_tabla + ["_color"]]
+        .style
+        .format(formato_2_decimales)
+        .apply(_pintar_rango, axis=1)
+        .set_properties(**{"text-align": "center"}),
         column_config={"_color": None},
         use_container_width=True,
         hide_index=True,
