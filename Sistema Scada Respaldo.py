@@ -6220,76 +6220,135 @@ def _fase_mayor_desviacion(i1: float, i2: float, i3: float, i_prom: float) -> st
     return f"{fase_max} ({vals[fase_max]:.2f} A, {sentido})"
 
 
-def obtener_historia_tag_dias(tag_name: str, dias: int = 30) -> pd.DataFrame:
-    """Consulta histórica de un tag en vfitagnumhistory siguiendo el patrón de INTERVAL N DAY."""
+def _obtener_engine_scada():
     fn_engine = globals().get("get_mysql_scada_engine")
-    engine = fn_engine() if callable(fn_engine) else globals().get("ENGINE_SCADA")
-    if not engine or not tag_name:
-        return pd.DataFrame()
-    try:
-        tag_limpio = str(tag_name).replace("'", "''").strip()
-        dias_int = int(dias)
-        query = f"""
-            SELECT h.FECHA, h.VALUE
-            FROM vfitagnumhistory h
-            JOIN VfiTagRef r ON h.GATEID = r.GATEID
-            WHERE r.NAME = '{tag_limpio}'
-              AND h.FECHA >= DATE_SUB(NOW(), INTERVAL {dias_int} DAY)
-            ORDER BY h.FECHA ASC
-        """
-        df = pd.read_sql(query, engine)
-        if df.empty:
-            return pd.DataFrame()
-        df["FECHA"] = pd.to_datetime(df["FECHA"], errors="coerce")
-        df["VALUE"] = pd.to_numeric(df["VALUE"], errors="coerce")
-        return df.dropna(subset=["FECHA", "VALUE"]).sort_values("FECHA").reset_index(drop=True)
-    except Exception:
-        return pd.DataFrame()
+    if callable(fn_engine):
+        return fn_engine()
+    return globals().get("ENGINE_SCADA")
 
 
 @st.cache_data(ttl=900)
-def _cargar_historico_fases_30d(tags_tuple: tuple, dias: int = 30) -> pd.DataFrame:
-    """Obtiene el histórico de cada tag usando obtener_historia_tag_dias y lo consolida."""
+def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
+    """Consulta en lotes las lecturas cercanas a hace 30 días (entre 25 y 35 días atrás) en vfitagnumhistory."""
     if not tags_tuple:
         return pd.DataFrame()
 
+    engine = _obtener_engine_scada()
+    if not engine:
+        return pd.DataFrame()
+
+    tags_lista = [str(t).replace("'", "''").strip() for t in dict.fromkeys(tags_tuple) if str(t).strip()]
+    if not tags_lista:
+        return pd.DataFrame()
+
     frames = []
-    for tag in dict.fromkeys(tags_tuple):
-        df_t = obtener_historia_tag_dias(tag, dias=dias)
-        if not df_t.empty:
-            df_t = df_t.rename(columns={"FECHA": "fecha", "VALUE": "valor"})
-            df_t["tag"] = str(tag)
-            frames.append(df_t[["tag", "fecha", "valor"]])
+    for i in range(0, len(tags_lista), 120):
+        lote = tags_lista[i:i + 120]
+        tags_sql = "', '".join(lote)
+        query = f"""
+            SELECT r.NAME AS tag, h.VALUE AS valor, h.FECHA AS fecha
+            FROM vfitagnumhistory h
+            JOIN VfiTagRef r ON h.GATEID = r.GATEID
+            WHERE r.NAME IN ('{tags_sql}')
+              AND h.FECHA >= DATE_SUB(NOW(), INTERVAL 35 DAY)
+              AND h.FECHA <= DATE_SUB(NOW(), INTERVAL 25 DAY)
+            ORDER BY h.FECHA ASC
+        """
+        try:
+            df_lote = pd.read_sql(query, engine)
+            if not df_lote.empty:
+                df_lote["fecha"] = pd.to_datetime(df_lote["fecha"], errors="coerce")
+                df_lote["valor"] = pd.to_numeric(df_lote["valor"], errors="coerce")
+                df_lote = df_lote.dropna(subset=["tag", "fecha", "valor"])
+                if not df_lote.empty:
+                    frames.append(df_lote)
+        except Exception:
+            continue
 
     if not frames:
         return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True)
+
+    df_all = pd.concat(frames, ignore_index=True)
+    target_30d = datetime.now() - timedelta(days=30)
+    df_all["diff_30d"] = (df_all["fecha"] - target_30d).abs()
+    # Conserva por tag la lectura más cercana al día -30
+    df_cerca = (
+        df_all.sort_values("diff_30d")
+        .groupby("tag", as_index=False)
+        .first()
+    )
+    return df_cerca
 
 
-def _obtener_di_cercano_a_fecha(df_hist_pozo: pd.DataFrame, target_dt: datetime, tolerancia_dias: int = 5):
-    if df_hist_pozo.empty:
-        return None
+@st.cache_data(ttl=900)
+def _cargar_serie_pozo_30d(t1: str, t2: str, t3: str) -> pd.DataFrame:
+    """Carga en una sola consulta por lotes el histórico de 30 días de las 3 fases de un pozo."""
+    engine = _obtener_engine_scada()
+    if not engine:
+        return pd.DataFrame()
 
-    df_tmp = df_hist_pozo.copy()
-    df_tmp["diff_abs"] = (df_tmp["fecha"] - target_dt).abs()
-    df_cerca = df_tmp[df_tmp["diff_abs"] <= timedelta(days=tolerancia_dias)]
-    if df_cerca.empty:
-        return None
+    tags_validos = [str(t).replace("'", "''").strip() for t in (t1, t2, t3) if t and str(t).strip()]
+    tags_unicos = list(dict.fromkeys(tags_validos))
+    if not tags_unicos:
+        return pd.DataFrame()
 
-    ts_mas_cercano = df_cerca.sort_values("diff_abs").iloc[0]["fecha"]
-    ventana = df_tmp[(df_tmp["fecha"] - ts_mas_cercano).abs() <= timedelta(hours=2)]
+    tags_sql = "', '".join(tags_unicos)
+    query = f"""
+        SELECT r.NAME AS tag, h.VALUE AS valor, h.FECHA AS fecha
+        FROM vfitagnumhistory h
+        JOIN VfiTagRef r ON h.GATEID = r.GATEID
+        WHERE r.NAME IN ('{tags_sql}')
+          AND h.FECHA >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+        ORDER BY h.FECHA ASC
+    """
+    try:
+        df_h = pd.read_sql(query, engine)
+    except Exception:
+        return pd.DataFrame()
 
-    piv = ventana.pivot_table(index="fecha", columns="tag", values="valor", aggfunc="last")
+    if df_h.empty:
+        return pd.DataFrame()
+
+    df_h["fecha"] = pd.to_datetime(df_h["fecha"], errors="coerce")
+    df_h["valor"] = pd.to_numeric(df_h["valor"], errors="coerce")
+    df_h = df_h.dropna(subset=["tag", "fecha", "valor"])
+    if df_h.empty:
+        return pd.DataFrame()
+
+    # Agrupa por minuto para reducir ruido de marcas de tiempo distintas en L1/L2/L3
+    df_h["minuto"] = df_h["fecha"].dt.floor("1min")
+    piv = df_h.pivot_table(index="minuto", columns="tag", values="valor", aggfunc="mean").sort_index()
     if piv.empty:
-        return None
+        return pd.DataFrame()
 
-    fila_ultimo = piv.sort_index().iloc[-1]
-    vals = [float(v) for v in fila_ultimo.dropna().tolist()]
-    if len(vals) < 3:
-        return None
+    df_serie = pd.DataFrame(index=piv.index)
+    df_serie["L1 (A)"] = piv[t1] if t1 in piv.columns else pd.NA
+    df_serie["L2 (A)"] = piv[t2] if t2 in piv.columns else pd.NA
+    df_serie["L3 (A)"] = piv[t3] if t3 in piv.columns else pd.NA
+    df_serie = df_serie.dropna(how="all")
+    if df_serie.empty:
+        return pd.DataFrame()
 
-    _, _, di_calc = _calcular_di_desde_fases(vals[0], vals[1], vals[2])
-    return round(float(di_calc), 2)
+    l1_s = pd.to_numeric(df_serie["L1 (A)"], errors="coerce").ffill().fillna(0.0)
+    l2_s = pd.to_numeric(df_serie["L2 (A)"], errors="coerce").ffill().fillna(0.0)
+    l3_s = pd.to_numeric(df_serie["L3 (A)"], errors="coerce").ffill().fillna(0.0)
+
+    prom_s = (l1_s + l2_s + l3_s) / 3.0
+    desv_s = pd.concat(
+        [(l1_s - prom_s).abs(), (l2_s - prom_s).abs(), (l3_s - prom_s).abs()],
+        axis=1,
+    ).max(axis=1)
+    di_s = ((desv_s / prom_s.replace(0, pd.NA)) * 100.0).fillna(0.0)
+
+    out = pd.DataFrame({
+        "fecha": df_serie.index,
+        "L1 (A)": l1_s.round(2),
+        "L2 (A)": l2_s.round(2),
+        "L3 (A)": l3_s.round(2),
+        "I_prom (A)": prom_s.round(2),
+        "D_I (%)": di_s.round(2),
+    })
+    return out.reset_index(drop=True)
 
 
 def construir_analisis_corrientes_pozos():
@@ -6327,8 +6386,8 @@ def construir_analisis_corrientes_pozos():
         return pd.DataFrame(), {}, "No hay tags de corriente en `amperajes_l`."
 
     mapa_scada = {}
-    for i in range(0, len(tags_unicos), 100):
-        lote = tags_unicos[i:i + 100]
+    for i in range(0, len(tags_unicos), 120):
+        lote = tags_unicos[i:i + 120]
         res_lote = fn_scada(lote)
         if isinstance(res_lote, dict):
             mapa_scada.update(res_lote)
@@ -6336,18 +6395,18 @@ def construir_analisis_corrientes_pozos():
     if not mapa_scada:
         return pd.DataFrame(), {}, "`cargar_datos_scada` no devolvió lecturas."
 
-    df_hist = _cargar_historico_fases_30d(tuple(tags_unicos), dias=30)
-    fecha_hace_30d = datetime.now() - timedelta(days=30)
+    df_30d_ref = _cargar_referencia_hace_30d_lotes(tuple(tags_unicos))
+    mapa_30d = dict(zip(df_30d_ref["tag"], df_30d_ref["valor"])) if not df_30d_ref.empty else {}
 
     registros = []
-    series_pozos = {}
+    meta_pozos = {}
 
     for nombre_pozo, (t1, t2, t3) in tags_pozo.items():
         i1, f1, ok1 = _desempaquetar_scada(mapa_scada.get(t1))
         i2, f2, ok2 = _desempaquetar_scada(mapa_scada.get(t2))
         i3, f3, ok3 = _desempaquetar_scada(mapa_scada.get(t3))
 
-        # Excluir pozos apagados (sin corriente activa en ninguna fase)
+        # Excluir pozos apagados
         if not (ok1 or ok2 or ok3):
             continue
         if i1 <= 0.5 and i2 <= 0.5 and i3 <= 0.5:
@@ -6358,39 +6417,20 @@ def construir_analisis_corrientes_pozos():
         fecha_lectura = next((f for f in (f1, f2, f3) if f and f != "N/A"), "N/A")
         fase_critica = _fase_mayor_desviacion(i1, i2, i3, i_prom)
 
-        df_h_p = pd.DataFrame()
         di_30d = None
-        if not df_hist.empty:
-            tags_p = [t for t in (t1, t2, t3) if t]
-            sub = df_hist[df_hist["tag"].isin(tags_p)].copy()
-            if not sub.empty:
-                di_30d = _obtener_di_cercano_a_fecha(sub, fecha_hace_30d, tolerancia_dias=5)
-                piv_p = sub.pivot_table(index="fecha", columns="tag", values="valor", aggfunc="mean").sort_index()
-                if not piv_p.empty:
-                    df_serie = pd.DataFrame(index=piv_p.index)
-                    df_serie["L1 (A)"] = piv_p[t1] if t1 in piv_p.columns else pd.NA
-                    df_serie["L2 (A)"] = piv_p[t2] if t2 in piv_p.columns else pd.NA
-                    df_serie["L3 (A)"] = piv_p[t3] if t3 in piv_p.columns else pd.NA
-                    df_serie = df_serie.dropna(how="all")
-                    if not df_serie.empty:
-                        l1_s = pd.to_numeric(df_serie["L1 (A)"], errors="coerce").ffill().fillna(0.0)
-                        l2_s = pd.to_numeric(df_serie["L2 (A)"], errors="coerce").ffill().fillna(0.0)
-                        l3_s = pd.to_numeric(df_serie["L3 (A)"], errors="coerce").ffill().fillna(0.0)
-                        prom_s = (l1_s + l2_s + l3_s) / 3.0
-                        desv_s = pd.concat(
-                            [(l1_s - prom_s).abs(), (l2_s - prom_s).abs(), (l3_s - prom_s).abs()],
-                            axis=1,
-                        ).max(axis=1)
-                        di_s = ((desv_s / prom_s.replace(0, pd.NA)) * 100.0).fillna(0.0)
-                        df_serie["L1 (A)"] = l1_s.round(2)
-                        df_serie["L2 (A)"] = l2_s.round(2)
-                        df_serie["L3 (A)"] = l3_s.round(2)
-                        df_serie["I_prom (A)"] = prom_s.round(2)
-                        df_serie["D_I (%)"] = di_s.round(2)
-                        df_h_p = df_serie.reset_index()
+        if t1 in mapa_30d and t2 in mapa_30d and t3 in mapa_30d:
+            _, _, di_30d = _calcular_di_desde_fases(
+                float(mapa_30d[t1]),
+                float(mapa_30d[t2]),
+                float(mapa_30d[t3]),
+            )
 
         tendencia_txt, _ = _clasificar_tendencia_30d(di_actual, di_30d)
-        series_pozos[nombre_pozo] = {
+
+        meta_pozos[nombre_pozo] = {
+            "t1": t1,
+            "t2": t2,
+            "t3": t3,
             "actual": {
                 "I1 (A)": round(float(i1), 2),
                 "I2 (A)": round(float(i2), 2),
@@ -6405,7 +6445,6 @@ def construir_analisis_corrientes_pozos():
                 "Última Lectura": fecha_lectura,
                 "Tags": f"{t1} | {t2} | {t3}",
             },
-            "historico": df_h_p,
         }
 
         registros.append({
@@ -6433,15 +6472,15 @@ def construir_analisis_corrientes_pozos():
                 df_out[c_num] = pd.to_numeric(df_out[c_num], errors="coerce").round(2)
         df_out = df_out.sort_values(by="D_I (%)", ascending=False).reset_index(drop=True)
 
-    return df_out, series_pozos, ""
+    return df_out, meta_pozos, ""
 
 
 # --- PESTAÑA 4: ANÁLISIS ENERGÉTICO DE CORRIENTES DE POZOS ---
 st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos Encendidos (L1 / L2 / L3)")
 
-df_energ, datos_por_pozo, motivo_vacio = construir_analisis_corrientes_pozos()
+df_energ, meta_pozos, motivo_vacio = construir_analisis_corrientes_pozos()
 
-if df_energ.empty or not datos_por_pozo:
+if df_energ.empty or not meta_pozos:
     st.warning(motivo_vacio or "No hay pozos encendidos con lecturas activas de corriente en este momento.")
 else:
     k1, k2, k3, k4, k5 = st.columns(5)
@@ -6579,16 +6618,17 @@ else:
         hide_index=True,
     )
 
-    # --- DETALLE E HISTÓRICO INDIVIDUAL POR POZO (vfitagnumhistory) ---
+    # --- DETALLE E HISTÓRICO INDIVIDUAL POR POZO (BAJO DEMANDA) ---
     st.divider()
     st.markdown("#### 🔍 Análisis Individual e Histórico (30 Días) por Pozo")
 
     lista_pozos_sel = df_energ["Pozo"].tolist()
     pozo_elegido = st.selectbox("Selecciona un pozo para ver su comportamiento detallado", options=lista_pozos_sel)
 
-    if pozo_elegido and pozo_elegido in datos_por_pozo:
-        info_p = datos_por_pozo[pozo_elegido]["actual"]
-        df_hist_p = datos_por_pozo[pozo_elegido]["historico"]
+    if pozo_elegido and pozo_elegido in meta_pozos:
+        datos_p = meta_pozos[pozo_elegido]
+        info_p = datos_p["actual"]
+        df_hist_p = _cargar_serie_pozo_30d(datos_p["t1"], datos_p["t2"], datos_p["t3"])
 
         d1, d2, d3, d4, d5 = st.columns(5)
         d1.metric("Desbalance Actual", f"{info_p['D_I (%)']:.2f}%")
@@ -6606,7 +6646,7 @@ else:
             f"**Tags:** `{info_p['Tags']}` ({info_p['Última Lectura']})"
         )
 
-        if isinstance(df_hist_p, pd.DataFrame) and not df_hist_p.empty:
+        if not df_hist_p.empty:
             fig_det = make_subplots(
                 rows=2,
                 cols=1,
@@ -6614,7 +6654,7 @@ else:
                 vertical_spacing=0.12,
                 subplot_titles=(
                     f"Comportamiento de Corrientes por Fase (L1, L2, L3) — {pozo_elegido}",
-                    f"Evolución del Desbalance D_I (%) en los Últimos Días — {pozo_elegido}",
+                    f"Evolución del Desbalance D_I (%) en los Últimos 30 Días — {pozo_elegido}",
                 ),
                 row_heights=[0.55, 0.45],
             )
