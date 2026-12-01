@@ -6184,7 +6184,7 @@ def construir_analisis_corrientes_pozos():
 
     mapa_pozos = fn_mapa()
     if not isinstance(mapa_pozos, dict) or not mapa_pozos:
-        return pd.DataFrame(), "`cargar_mapa_pozos_desde_db()` no devolvió pozos (revisa `get_mysql_telemetria_engine()` o la tabla `Diccionario_de_pozos`)."
+        return pd.DataFrame(), "`cargar_mapa_pozos_desde_db()` no devolvió pozos."
 
     fn_scada = globals().get("cargar_datos_scada")
     if not callable(fn_scada):
@@ -6202,7 +6202,7 @@ def construir_analisis_corrientes_pozos():
 
     tags_unicos = list(dict.fromkeys(tags_a_consultar))
     if not tags_unicos:
-        return pd.DataFrame(), "No hay tags de corriente en `amperajes_l` dentro de `cargar_mapa_pozos_desde_db()`."
+        return pd.DataFrame(), "No hay tags de corriente en `amperajes_l`."
 
     mapa_scada = {}
     for i in range(0, len(tags_unicos), 100):
@@ -6212,7 +6212,7 @@ def construir_analisis_corrientes_pozos():
             mapa_scada.update(res_lote)
 
     if not mapa_scada:
-        return pd.DataFrame(), f"`cargar_datos_scada` no devolvió valores para los {len(tags_unicos)} tags de `amperajes_l`."
+        return pd.DataFrame(), "`cargar_datos_scada` no devolvió lecturas."
 
     registros = []
     for nombre_pozo, info in mapa_pozos.items():
@@ -6233,12 +6233,22 @@ def construir_analisis_corrientes_pozos():
         a2, f2, ok2 = _desempaquetar_scada(mapa_scada.get(t2))
         a3, f3, ok3 = _desempaquetar_scada(mapa_scada.get(t3))
 
+        # Filtrar pozos apagados: si no tienen lectura válida o sus tres líneas están en 0 A, se omiten
         if not (ok1 or ok2 or ok3):
             continue
+        if a1 <= 0.5 and a2 <= 0.5 and a3 <= 0.5:
+            continue
 
-        promedio = (a1 + a2 + a3) / 3.0
-        max_desb = max(abs(x - promedio) / promedio * 100.0 for x in (a1, a2, a3)) if promedio > 0 else 0.0
-        rango_txt, color_hex = _clasificar_separacion_corriente(max_desb)
+        fases = [a1, a2, a3]
+        promedio = sum(fases) / 3.0
+        max_a = max(fases)
+        min_a = min(fases)
+        diferencia_a = max_a - min_a
+
+        # Separación porcentual entre la línea más alta y la más baja respecto al promedio de las 3 fases
+        separacion_pct = (diferencia_a / promedio * 100.0) if promedio > 0 else 0.0
+        rango_txt, color_hex = _clasificar_separacion_corriente(separacion_pct)
+        diagnostico = "⚠️ Desbalance entre fases (≥ 5%)" if separacion_pct >= 5.0 else "✅ Fases balanceadas (< 5%)"
         fecha_lectura = next((f for f in (f1, f2, f3) if f and f != "N/A"), "N/A")
 
         registros.append({
@@ -6247,7 +6257,9 @@ def construir_analisis_corrientes_pozos():
             "A2 (Act)": round(a2, 2),
             "A3 (Act)": round(a3, 2),
             "Promedio (A)": round(promedio, 2),
-            "Separación (%)": round(max_desb, 2),
+            "Dif. Máx-Mín (A)": round(diferencia_a, 2),
+            "Separación (%)": round(separacion_pct, 2),
+            "Diagnóstico": diagnostico,
             "Rango": rango_txt,
             "Última Lectura": fecha_lectura,
             "_color": color_hex,
@@ -6260,16 +6272,19 @@ def construir_analisis_corrientes_pozos():
 
 
 # --- PESTAÑA 4: ANÁLISIS ENERGÉTICO DE CORRIENTES DE POZOS ---
-st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos (L1 / L2 / L3)")
+st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos Encendidos (L1 / L2 / L3)")
 
 df_energ, motivo_vacio = construir_analisis_corrientes_pozos()
 
 if df_energ.empty:
-    st.warning(motivo_vacio or "No se encontraron datos de `amperajes_l` en los pozos.")
+    st.warning(motivo_vacio or "No hay pozos encendidos con lecturas activas de corriente en este momento.")
 else:
+    total_encendidos = len(df_energ)
+    con_problema = int((df_energ["Separación (%)"] >= 5.0).sum())
+
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Pozos Analizados", len(df_energ))
-    k2.metric("Rojo (≤ 5%)", int((df_energ["Separación (%)"] <= 5.0).sum()))
+    k1.metric("Pozos Encendidos", total_encendidos)
+    k2.metric("Rojo (0%–5%)", int((df_energ["Separación (%)"] <= 5.0).sum()))
     k3.metric("Amarillo (5%–15%)", int(((df_energ["Separación (%)"] > 5.0) & (df_energ["Separación (%)"] <= 15.0)).sum()))
     k4.metric("Naranja (15%–25%)", int(((df_energ["Separación (%)"] > 15.0) & (df_energ["Separación (%)"] <= 25.0)).sum()))
     k5.metric("Verde (> 25%)", int((df_energ["Separación (%)"] > 25.0).sum()))
@@ -6280,7 +6295,7 @@ else:
         "15% – 25% (Naranja)",
         "> 25% (Verde)",
     ]
-    seleccion_rango = st.multiselect("Filtrar por separación de corriente", opciones_rango, default=opciones_rango)
+    seleccion_rango = st.multiselect("Filtrar por rango de separación entre líneas", opciones_rango, default=opciones_rango)
     df_vista = df_energ[df_energ["Rango"].isin(seleccion_rango)].copy()
 
     mapa_colores_grafica = {
@@ -6296,15 +6311,22 @@ else:
         y="Separación (%)",
         color="Rango",
         color_discrete_map=mapa_colores_grafica,
-        hover_data=["A1 (Act)", "A2 (Act)", "A3 (Act)", "Promedio (A)", "Última Lectura"],
-        title="Separación Porcentual de Corrientes por Pozo",
+        hover_data=["A1 (Act)", "A2 (Act)", "A3 (Act)", "Dif. Máx-Mín (A)", "Diagnóstico", "Última Lectura"],
+        title="Separación Porcentual entre Líneas de Corriente (Solo Pozos Encendidos)",
+    )
+    fig_corr.add_hline(
+        y=5.0,
+        line_dash="dash",
+        line_color="#FF4C4C",
+        annotation_text="Umbral 5% (Despegue entre líneas)",
+        annotation_position="top right",
     )
     fig_corr.update_layout(
         template="plotly_dark",
         paper_bgcolor="#000000",
         plot_bgcolor="#081421",
         xaxis_title="Pozo",
-        yaxis_title="Separación (%)",
+        yaxis_title="Separación entre líneas (%)",
     )
     st.plotly_chart(fig_corr, use_container_width=True)
 
@@ -6315,7 +6337,18 @@ else:
             for col in row.index
         ]
 
-    cols_tabla = ["Pozo", "A1 (Act)", "A2 (Act)", "A3 (Act)", "Promedio (A)", "Separación (%)", "Rango", "Última Lectura"]
+    cols_tabla = [
+        "Pozo",
+        "A1 (Act)",
+        "A2 (Act)",
+        "A3 (Act)",
+        "Promedio (A)",
+        "Dif. Máx-Mín (A)",
+        "Separación (%)",
+        "Diagnóstico",
+        "Rango",
+        "Última Lectura",
+    ]
     st.dataframe(
         df_vista[cols_tabla + ["_color"]].style.apply(_pintar_rango, axis=1).set_properties(**{"text-align": "center"}),
         column_config={"_color": None},
