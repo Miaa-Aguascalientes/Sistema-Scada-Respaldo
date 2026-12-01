@@ -6153,69 +6153,44 @@ import pandas as pd
 import plotly.express as px
 
 
-def _ejecutar_consulta_segura(query: str, origen_tipo: str = "dic") -> pd.DataFrame:
-    """Ejecuta una consulta usando obtener_datos si existe, o busca un motor/DataFrame disponible."""
-    fn_obtener = globals().get("obtener_datos")
-    if callable(fn_obtener):
-        try:
-            res = fn_obtener(query, origen_tipo)
-            if isinstance(res, pd.DataFrame):
-                return res
-        except TypeError:
-            try:
-                res = fn_obtener(query)
-                if isinstance(res, pd.DataFrame):
-                    return res
-            except Exception:
-                pass
-        except Exception:
-            pass
+def _obtener_diccionario_pozos_normalizado():
+    """Obtiene Diccionario_de_pozos (dict o DataFrame) y lo normaliza a {clave_pozo: dict_info}."""
+    fuente = None
+    for nombre in ("Diccionario_de_pozos", "diccionario_de_pozos"):
+        if nombre in globals() and globals()[nombre] is not None:
+            fuente = globals()[nombre]
+            break
+        if "st" in globals() and hasattr(st, "session_state") and nombre in st.session_state:
+            fuente = st.session_state[nombre]
+            break
 
-    # Respaldo por motores SQLAlchemy conocidos si obtener_datos no existe o falló
-    posibles_motores = (
-        [globals().get("ENGINE_DIC"), globals().get("ENGINE_SCADA")]
-        if origen_tipo == "dic"
-        else [globals().get("ENGINE_SCADA"), globals().get("ENGINE_DIC")]
-    )
-    for extra_key in ("engine_dic", "engine_scada", "engine"):
-        posibles_motores.append(globals().get(extra_key))
-
-    for eng in posibles_motores:
-        if eng is not None:
-            try:
-                return pd.read_sql(query, eng)
-            except Exception:
-                continue
-
-    return pd.DataFrame()
-
-
-def _consultar_ultimos_valores_tags(tags_lista):
-    tags_limpios = [str(t).strip() for t in tags_lista if pd.notnull(t) and str(t).strip() != ""]
-    tags_unicos = list(dict.fromkeys(tags_limpios))
-    if not tags_unicos:
+    if fuente is None:
         return {}
 
-    mapa_valores = {}
-    for i in range(0, len(tags_unicos), 100):
-        lote = tags_unicos[i:i + 100]
-        tags_sql = "', '".join(lote)
-        query = f"""
-            SELECT r.NAME, h.VALUE, h.FECHA
-            FROM VfiTagNumHistory_Ultimo h
-            JOIN VfiTagRef r ON h.GATEID = r.GATEID
-            WHERE r.NAME IN ('{tags_sql}')
-              AND h.FECHA = (
-                  SELECT MAX(FECHA)
-                  FROM VfiTagNumHistory_Ultimo
-                  WHERE GATEID = h.GATEID
-              )
-        """
-        df_lote = _ejecutar_consulta_segura(query, "scada")
-        if not df_lote.empty and "NAME" in df_lote.columns and "VALUE" in df_lote.columns:
-            for _, r in df_lote.iterrows():
-                mapa_valores[str(r["NAME"])] = r["VALUE"]
-    return mapa_valores
+    if isinstance(fuente, dict):
+        return fuente
+
+    if isinstance(fuente, pd.DataFrame) and not fuente.empty:
+        salida = {}
+        for idx, row in fuente.iterrows():
+            clave = row.get("Pozos") or row.get("bomba") or row.get("nombre") or str(idx)
+            salida[str(clave)] = row.to_dict()
+        return salida
+
+    return {}
+
+
+def _extraer_valor_y_fecha(lectura_scada):
+    """Desempaqueta (valor, fecha_str) devuelto por cargar_datos_scada."""
+    if not isinstance(lectura_scada, (tuple, list)) or len(lectura_scada) == 0:
+        return 0.0, "N/A"
+    raw_val = lectura_scada[0]
+    fecha_str = str(lectura_scada[1]) if len(lectura_scada) > 1 and lectura_scada[1] is not None else "N/A"
+    try:
+        val = float(raw_val) if raw_val is not None else 0.0
+    except (TypeError, ValueError):
+        val = 0.0
+    return val, fecha_str
 
 
 def _clasificar_separacion_corriente(sep_pct: float):
@@ -6230,53 +6205,42 @@ def _clasificar_separacion_corriente(sep_pct: float):
 
 
 def construir_analisis_corrientes_pozos() -> pd.DataFrame:
-    df_base = _ejecutar_consulta_segura(
-        "SELECT * FROM Diccionario_de_pozos WHERE bomba != 'Sin telemetria'",
-        "dic"
-    )
-
-    # Si no se pudo consultar por SQL, intenta reutilizar df_dic si ya existe en memoria
-    if df_base.empty:
-        for nombre_df in ("df_dic", "df_pozos", "diccionario_pozos_df"):
-            cand = globals().get(nombre_df)
-            if isinstance(cand, pd.DataFrame) and not cand.empty:
-                df_base = cand.copy()
-                break
-
-    if df_base.empty:
-        return pd.DataFrame()
-
-    cols_fases = [c for c in ["amperaje_L1", "amperaje_L2", "amperaje_L3"] if c in df_base.columns]
-    if len(cols_fases) < 3:
+    dic_pozos = _obtener_diccionario_pozos_normalizado()
+    if not dic_pozos:
         return pd.DataFrame()
 
     tags_a_consultar = []
-    for _, row in df_base.iterrows():
-        for col in ["amperaje_L1", "amperaje_L2", "amperaje_L3"]:
-            val = row.get(col)
-            if pd.notnull(val) and str(val).strip() != "":
-                tags_a_consultar.append(str(val).strip())
+    for _, info in dic_pozos.items():
+        if not isinstance(info, dict):
+            continue
+        for col in ("amperaje_L1", "amperaje_L2", "amperaje_L3"):
+            tag = info.get(col)
+            if tag is not None and str(tag).strip() != "":
+                tags_a_consultar.append(str(tag).strip())
 
-    mapa_lecturas = _consultar_ultimos_valores_tags(tags_a_consultar)
+    tags_unicos = list(dict.fromkeys(tags_a_consultar))
+    if not tags_unicos:
+        return pd.DataFrame()
+
+    mapa_scada = {}
+    for i in range(0, len(tags_unicos), 100):
+        lote = tags_unicos[i:i + 100]
+        res_lote = cargar_datos_scada(lote)
+        if isinstance(res_lote, dict):
+            mapa_scada.update(res_lote)
 
     registros = []
-    for _, info in df_base.iterrows():
-        tag_l1 = str(info.get("amperaje_L1", "")).strip()
-        tag_l2 = str(info.get("amperaje_L2", "")).strip()
-        tag_l3 = str(info.get("amperaje_L3", "")).strip()
+    for pozo_key, info in dic_pozos.items():
+        if not isinstance(info, dict):
+            continue
 
-        try:
-            a1 = float(mapa_lecturas.get(tag_l1, 0) or 0)
-        except (TypeError, ValueError):
-            a1 = 0.0
-        try:
-            a2 = float(mapa_lecturas.get(tag_l2, 0) or 0)
-        except (TypeError, ValueError):
-            a2 = 0.0
-        try:
-            a3 = float(mapa_lecturas.get(tag_l3, 0) or 0)
-        except (TypeError, ValueError):
-            a3 = 0.0
+        tag_l1 = str(info.get("amperaje_L1") or "").strip()
+        tag_l2 = str(info.get("amperaje_L2") or "").strip()
+        tag_l3 = str(info.get("amperaje_L3") or "").strip()
+
+        a1, f1 = _extraer_valor_y_fecha(mapa_scada.get(tag_l1))
+        a2, f2 = _extraer_valor_y_fecha(mapa_scada.get(tag_l2))
+        a3, f3 = _extraer_valor_y_fecha(mapa_scada.get(tag_l3))
 
         if a1 <= 0 and a2 <= 0 and a3 <= 0:
             continue
@@ -6285,7 +6249,8 @@ def construir_analisis_corrientes_pozos() -> pd.DataFrame:
         max_desb = max(abs(x - promedio) / promedio * 100.0 for x in (a1, a2, a3)) if promedio > 0 else 0.0
         rango_txt, color_hex = _clasificar_separacion_corriente(max_desb)
 
-        nombre_pozo = str(info.get("Pozos") or info.get("bomba") or "")
+        fecha_lectura = next((f for f in (f1, f2, f3) if f and f != "N/A"), "N/A")
+        nombre_pozo = str(info.get("Pozos") or info.get("nombre") or info.get("bomba") or pozo_key)
 
         registros.append({
             "Pozo": nombre_pozo,
@@ -6295,6 +6260,7 @@ def construir_analisis_corrientes_pozos() -> pd.DataFrame:
             "Promedio (A)": round(promedio, 2),
             "Separación (%)": round(max_desb, 2),
             "Rango": rango_txt,
+            "Última Lectura": fecha_lectura,
             "_color": color_hex,
         })
 
@@ -6310,7 +6276,7 @@ st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos (L1 / L2 / L3)
 df_energ = construir_analisis_corrientes_pozos()
 
 if df_energ.empty:
-    st.warning("No se encontraron lecturas activas de `amperaje_L1`, `amperaje_L2` y `amperaje_L3` en SCADA o no hay conexión activa.")
+    st.warning("No se encontraron datos de `amperaje_L1`, `amperaje_L2` y `amperaje_L3` en `Diccionario_de_pozos` / `cargar_datos_scada`.")
 else:
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Pozos con Corriente", len(df_energ))
@@ -6341,7 +6307,7 @@ else:
         y="Separación (%)",
         color="Rango",
         color_discrete_map=mapa_colores_grafica,
-        hover_data=["A1 (Act)", "A2 (Act)", "A3 (Act)", "Promedio (A)"],
+        hover_data=["A1 (Act)", "A2 (Act)", "A3 (Act)", "Promedio (A)", "Última Lectura"],
         title="Separación Porcentual de Corrientes por Pozo",
     )
     fig_corr.update_layout(
@@ -6360,7 +6326,7 @@ else:
             for col in row.index
         ]
 
-    cols_tabla = ["Pozo", "A1 (Act)", "A2 (Act)", "A3 (Act)", "Promedio (A)", "Separación (%)", "Rango"]
+    cols_tabla = ["Pozo", "A1 (Act)", "A2 (Act)", "A3 (Act)", "Promedio (A)", "Separación (%)", "Rango", "Última Lectura"]
     st.dataframe(
         df_vista[cols_tabla + ["_color"]].style.apply(_pintar_rango, axis=1).set_properties(**{"text-align": "center"}),
         column_config={"_color": None},
