@@ -6503,7 +6503,7 @@ def _exportar_grafico_png_bytes(fig_obj) -> bytes:
     if fig_obj is None:
         return b""
     try:
-        img_bytes = fig_obj.to_image(format="png", width=1100, height=1300, scale=1.5)
+        img_bytes = fig_obj.to_image(format="png", width=1100, height=1050, scale=1.5)
         return img_bytes if isinstance(img_bytes, (bytes, bytearray)) else b""
     except Exception:
         return b""
@@ -6640,7 +6640,7 @@ def _generar_pdf_informe_ejecutivo(
                 img_buf = io.BytesIO(grafico_png_bytes)
                 img_rl = RLImage(img_buf)
                 ancho_max = 540.0
-                alto_max = 520.0
+                alto_max = 500.0
                 escala = min(ancho_max / float(img_rl.imageWidth), alto_max / float(img_rl.imageHeight))
                 img_rl.drawWidth = float(img_rl.imageWidth) * escala
                 img_rl.drawHeight = float(img_rl.imageHeight) * escala
@@ -7090,26 +7090,18 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
 
         registros.append({
             "Pozo": nombre_pozo,
+            "Tendencia": tendencia_txt,
             "Diagnóstico": diagnostico_corto,
             "D_I (%)": round(float(di_actual), 2),
             "D_V (%)": round(float(dv_actual), 2) if tiene_voltaje else float("nan"),
             "Hace 30 días D_I (%)": round(float(di_30d), 2) if di_30d is not None else float("nan"),
             "Hace 30 días D_V (%)": round(float(dv_30d), 2) if dv_30d is not None else float("nan"),
-            "Tendencia": tendencia_txt,
             "I1 (A)": round(float(i1), 2),
             "I2 (A)": round(float(i2), 2),
             "I3 (A)": round(float(i3), 2),
             "I_prom (A)": round(float(i_prom), 2),
             "Desv. Máx I (A)": round(float(max_desv_i), 2),
-            "V_L1 (V)": int(v1) if tiene_voltaje else float("nan"),
-            "V_L2 (V)": int(v2) if tiene_voltaje else float("nan"),
-            "V_L3 (V)": int(v3) if tiene_voltaje else float("nan"),
-            "V_prom (V)": int(v_prom) if tiene_voltaje else float("nan"),
-            "Desv. Máx V (V)": int(max_desv_v) if tiene_voltaje else float("nan"),
-            "Interpretación": interpretacion,
             "Rango": rango_txt,
-            "Fase Mayor Desv. I": fase_critica_i,
-            "Fase Mayor Desv. V": fase_critica_v,
             "Última Lectura": fecha_lectura,
             "_color": color_hex,
             "_color_diag": color_diag,
@@ -7259,15 +7251,6 @@ def render_pestana_energetico():
     df_vista["D_V Texto"] = df_vista["D_V (%)"].apply(
         lambda x: f"{float(x):.2f}%" if pd.notna(x) else "N/A"
     )
-    for col_v_txt, col_v_num in (
-        ("V_L1 Texto", "V_L1 (V)"),
-        ("V_L2 Texto", "V_L2 (V)"),
-        ("V_L3 Texto", "V_L3 (V)"),
-        ("V_prom Texto", "V_prom (V)"),
-    ):
-        df_vista[col_v_txt] = df_vista[col_v_num].apply(
-            lambda x: f"{int(round(float(x)))}" if pd.notna(x) else "N/A"
-        )
 
     mapa_colores_grafica = {
         "0–3 % (Normal)": "#00FF00",
@@ -7289,10 +7272,6 @@ def render_pestana_energetico():
             "I2 (A)",
             "I3 (A)",
             "I_prom (A)",
-            "V_L1 Texto",
-            "V_L2 Texto",
-            "V_L3 Texto",
-            "V_prom Texto",
             "Hace 30d I Texto",
             "Tendencia",
             "Última Lectura",
@@ -7327,11 +7306,10 @@ def render_pestana_energetico():
             "<b>Pozo: %{x}</b><br>"
             "<b>D_I Actual: %{y:.2f}%</b> | <b>D_V Actual: %{customdata[0]}</b><br>"
             "<b>Diagnóstico: %{customdata[1]}</b><br>"
-            "<b>Hace 30 días D_I: %{customdata[10]}</b> | Tendencia: <b>%{customdata[11]}</b><br>"
+            "<b>Hace 30 días D_I: %{customdata[6]}</b> | Tendencia: <b>%{customdata[7]}</b><br>"
             "────────────────────────────────────────<br>"
             "Corriente: L1=<b>%{customdata[2]:.2f} A</b> | L2=<b>%{customdata[3]:.2f} A</b> | L3=<b>%{customdata[4]:.2f} A</b> (Prom: <b>%{customdata[5]:.2f} A</b>)<br>"
-            "Voltaje: V_L1=<b>%{customdata[6]} V</b> | V_L2=<b>%{customdata[7]} V</b> | V_L3=<b>%{customdata[8]} V</b> (Prom: <b>%{customdata[9]} V</b>)<br>"
-            "Última lectura: %{customdata[12]}"
+            "Última lectura: %{customdata[8]}"
             "<extra></extra>"
         )
     )
@@ -7353,7 +7331,7 @@ def render_pestana_energetico():
                 estilos.append(f"background-color: {bg_i}; color: #000000; font-weight: bold;")
             elif col == "Diagnóstico":
                 estilos.append(f"background-color: {bg_d}; color: #000000; font-weight: bold;")
-            elif col in ("D_V (%)", "V_prom (V)", "V_L1 (V)", "V_L2 (V)", "V_L3 (V)", "Desv. Máx V (V)"):
+            elif col in ("D_V (%)", "Hace 30 días D_V (%)"):
                 estilos.append("color: #00E5FF;")
             else:
                 estilos.append(f"color: {bg_i};")
@@ -7361,25 +7339,18 @@ def render_pestana_energetico():
 
     cols_tabla = [
         "Pozo",
+        "Tendencia",
         "Diagnóstico",
         "D_I (%)",
         "D_V (%)",
         "Hace 30 días D_I (%)",
         "Hace 30 días D_V (%)",
-        "Tendencia",
         "I1 (A)",
         "I2 (A)",
         "I3 (A)",
         "I_prom (A)",
         "Desv. Máx I (A)",
-        "V_L1 (V)",
-        "V_L2 (V)",
-        "V_L3 (V)",
-        "V_prom (V)",
-        "Desv. Máx V (V)",
         "Rango",
-        "Fase Mayor Desv. I",
-        "Fase Mayor Desv. V",
         "Última Lectura",
     ]
 
@@ -7391,10 +7362,6 @@ def render_pestana_energetico():
     for col_amp in ("I1 (A)", "I2 (A)", "I3 (A)", "I_prom (A)", "Desv. Máx I (A)"):
         df_tabla_mostrar[col_amp] = df_tabla_mostrar[col_amp].apply(
             lambda x: f"{float(x):.2f}" if pd.notna(x) else "N/A"
-        )
-    for col_vol in ("V_L1 (V)", "V_L2 (V)", "V_L3 (V)", "V_prom (V)", "Desv. Máx V (V)"):
-        df_tabla_mostrar[col_vol] = df_tabla_mostrar[col_vol].apply(
-            lambda x: f"{int(round(float(x)))}" if pd.notna(x) else "N/A"
         )
 
     df_tabla_mostrar["_color"] = df_vista["_color"].values
@@ -7413,43 +7380,28 @@ def render_pestana_energetico():
     st.divider()
     st.markdown("#### 🔍 Análisis en Particular del Pozo Seleccionado (Corrientes y Voltajes)")
 
-    c_sel, c_umbral, c_btn = st.columns([0.55, 0.25, 0.20])
     lista_pozos_sel = df_energ["Pozo"].tolist()
-    with c_sel:
-        pozo_elegido = st.selectbox(
-            "Selecciona un pozo para ver su análisis en particular",
-            options=lista_pozos_sel,
-            key="pozo_analisis_energetico_30d",
-        )
-    with c_umbral:
-        umbral_bajon_pct = st.number_input(
-            "Umbral caída bajón CFE (%)",
-            min_value=5.0,
-            max_value=80.0,
-            value=15.0,
-            step=5.0,
-            key="umbral_bajon_cfe_pct",
-        )
-    with c_btn:
-        st.write("")
-        cargar_hist_pozo = st.button("Cargar histórico 30d", key="btn_cargar_hist_pozo_30d", use_container_width=True)
+    pozo_elegido = st.selectbox(
+        "Selecciona un pozo para ver su análisis en particular",
+        options=lista_pozos_sel,
+        key="pozo_analisis_energetico_30d",
+    )
+
+    umbral_bajon_pct = 15.0
 
     if pozo_elegido and pozo_elegido in meta_pozos:
         datos_p = meta_pozos[pozo_elegido]
         info_p = datos_p["actual"]
 
-        cache_hist_key = f"hist_30d_{pozo_elegido}"
-        if cargar_hist_pozo or cache_hist_key not in st.session_state:
-            st.session_state[cache_hist_key] = _cargar_serie_pozo_30d(
-                datos_p["t1"],
-                datos_p["t2"],
-                datos_p["t3"],
-                datos_p["tv1"],
-                datos_p["tv2"],
-                datos_p["tv3"],
-                freq_agrupacion="1h",
-            )
-        df_hist_p = st.session_state.get(cache_hist_key, pd.DataFrame())
+        df_hist_p = _cargar_serie_pozo_30d(
+            datos_p["t1"],
+            datos_p["t2"],
+            datos_p["t3"],
+            datos_p["tv1"],
+            datos_p["tv2"],
+            datos_p["tv3"],
+            freq_agrupacion="1h",
+        )
         bajones_info = _detectar_bajones_cfe(df_hist_p, caida_min_pct=float(umbral_bajon_pct))
 
         di_p = float(info_p["D_I (%)"])
@@ -7515,17 +7467,16 @@ def render_pestana_energetico():
         fig_det = None
         if not df_hist_p.empty:
             fig_det = make_subplots(
-                rows=4,
+                rows=3,
                 cols=1,
                 shared_xaxes=True,
-                vertical_spacing=0.075,
+                vertical_spacing=0.085,
                 subplot_titles=(
                     f"Corrientes por Fase (L1, L2, L3) — {pozo_elegido}",
                     f"Voltajes por Fase (voltaje_L1, voltaje_L2, voltaje_L3) — {pozo_elegido}",
                     "Evolución del Desbalance de Corriente D_I (%) — Últimos 30 Días",
-                    "Evolución del Desbalance de Voltaje D_V (%) — Últimos 30 Días",
                 ),
-                row_heights=[0.26, 0.26, 0.24, 0.24],
+                row_heights=[0.34, 0.34, 0.32],
             )
 
             fig_det.add_trace(
@@ -7631,32 +7582,14 @@ def render_pestana_energetico():
             fig_det.add_hline(y=5.0, line_dash="dash", line_color="#FFD700", row=3, col=1)
             fig_det.add_hline(y=10.0, line_dash="dash", line_color="#FF4C4C", row=3, col=1)
 
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["D_V (%)"],
-                    mode="lines+markers",
-                    name="D_V (%)",
-                    line=dict(color="#00E5FF", width=2.1),
-                    marker=dict(size=4, color="#00E5FF"),
-                    fill="tozeroy",
-                    fillcolor="rgba(0, 229, 255, 0.16)",
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>D_V: <b>%{y:.2f}%</b><extra></extra>",
-                ),
-                row=4,
-                col=1,
-            )
-            fig_det.add_hline(y=1.0, line_dash="dash", line_color="#FFD700", row=4, col=1)
-
-            _aplicar_estilo_hud_grafico(fig_det, height=860, hovermode="x unified")
+            _aplicar_estilo_hud_grafico(fig_det, height=690, hovermode="x unified")
             fig_det.update_layout(
                 legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, bgcolor="rgba(0,0,0,0)"),
             )
             fig_det.update_yaxes(title_text="Corriente (A)", row=1, col=1)
             fig_det.update_yaxes(title_text="Voltaje (V)", row=2, col=1)
             fig_det.update_yaxes(title_text="D_I (%)", row=3, col=1)
-            fig_det.update_yaxes(title_text="D_V (%)", row=4, col=1)
-            fig_det.update_xaxes(title_text="Fecha / Hora", row=4, col=1)
+            fig_det.update_xaxes(title_text="Fecha / Hora", row=3, col=1)
 
             st.plotly_chart(fig_det, use_container_width=True)
 
@@ -7752,7 +7685,6 @@ def render_pestana_energetico():
             mime="application/pdf",
             key=f"btn_pdf_{pozo_elegido}",
         )
-
 
 if tab_activa == "energetico":
     render_pestana_energetico()
