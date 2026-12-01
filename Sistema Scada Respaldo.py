@@ -7195,67 +7195,30 @@ def render_pestana_energetico():
         )
 
     n_encendidos = len(df_energ)
-    n_normal_di = int((df_energ["D_I (%)"] <= 3.0).sum())
-    n_anom_di = int((df_energ["D_I (%)"] > 3.0).sum())
-    dv_validos = df_energ["D_V (%)"].dropna()
-    n_dv_mayor_1 = int((dv_validos > 1.0).sum())
-    n_con_dv = int(df_energ["Diagnóstico"].isin(["Voltaje y corriente desbalanceados", "Solo voltaje desbalanceado"]).sum())
+    n_rojo = int((df_energ["Rango"] == "> 10 % (Crítico)").sum())
+    n_naranja = int((df_energ["Rango"] == "5–10 % (Anomalía)").sum())
+    n_amarillo = int((df_energ["Rango"] == "3–5 % (Atención)").sum())
+    n_verde = int((df_energ["Rango"] == "0–3 % (Normal)").sum())
 
     ico_bolt = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>'
+    ico_rojo = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><circle cx="12" cy="16" r="1"/></svg>'
+    ico_naranja = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><circle cx="12" cy="17" r="1"/></svg>'
+    ico_amarillo = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M2 12h4l3-7 6 14 3-7h4"/></svg>'
     ico_ok = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 6L9 17l-5-5"/></svg>'
-    ico_warn = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><circle cx="12" cy="17" r="1"/></svg>'
-    ico_wave = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M2 12h4l3-7 6 14 3-7h4"/></svg>'
-    ico_alert = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><circle cx="12" cy="16" r="1"/></svg>'
 
     k1, k2, k3, k4, k5 = st.columns(5)
     with k1:
         _render_tarjeta_hud("POZOS ENCENDIDOS", str(n_encendidos), "Con telemetría activa", "#00E5FF", ico_bolt)
     with k2:
-        _render_tarjeta_hud("NORMAL D_I (0–3%)", str(n_normal_di), "Corriente balanceada", "#22C55E", ico_ok)
+        _render_tarjeta_hud("CRÍTICOS > 10%", str(n_rojo), "Barras rojas (> 10%)", "#FF4C4C", ico_rojo)
     with k3:
-        _render_tarjeta_hud("ATENCIÓN / ANOMALÍA D_I", str(n_anom_di), "Desbalance > 3%", "#FF8C00" if n_anom_di > 0 else "#22C55E", ico_warn)
+        _render_tarjeta_hud("ANOMALÍA 5–10%", str(n_naranja), "Barras naranjas (5–10%)", "#FF8C00", ico_naranja)
     with k4:
-        _render_tarjeta_hud("DESBALANCE VOLTAJE D_V", str(n_dv_mayor_1), "Tensión > 1%", "#FFD700" if n_dv_mayor_1 > 0 else "#22C55E", ico_wave)
+        _render_tarjeta_hud("ATENCIÓN 3–5%", str(n_amarillo), "Barras amarillas (3–5%)", "#FFD700", ico_amarillo)
     with k5:
-        _render_tarjeta_hud("CON DESBALANCE VOLTAJE", str(n_con_dv), "Diagnóstico de tensión", "#FF4C4C" if n_con_dv > 0 else "#22C55E", ico_alert)
+        _render_tarjeta_hud("NORMAL 0–3%", str(n_verde), "Barras verdes (0–3%)", "#22C55E", ico_ok)
 
-    c_fil1, c_fil2, c_fil3 = st.columns([0.45, 0.30, 0.25])
-    opciones_rango = [
-        "0–3 % (Normal)",
-        "3–5 % (Atención)",
-        "5–10 % (Anomalía)",
-        "> 10 % (Crítico)",
-    ]
-    with c_fil1:
-        seleccion_rango = st.multiselect(
-            "Filtrar por clasificación de corriente (D_I)",
-            opciones_rango,
-            default=opciones_rango,
-            key="filtro_rango_di_energetico",
-        )
-    with c_fil2:
-        opciones_diag = sorted(df_energ["Diagnóstico"].dropna().unique().tolist())
-        seleccion_diag = st.multiselect(
-            "Filtrar por diagnóstico (Voltaje vs. Corriente)",
-            opciones_diag,
-            default=opciones_diag,
-            key="filtro_diag_dv_di_energetico",
-        )
-    with c_fil3:
-        solo_con_desbalance = st.toggle("Solo D_I > 3% o D_V > 1%", value=False, key="toggle_solo_desbalance_di")
-
-    df_vista = df_energ[
-        df_energ["Rango"].isin(seleccion_rango) & df_energ["Diagnóstico"].isin(seleccion_diag)
-    ].copy()
-    if solo_con_desbalance:
-        df_vista = df_vista[
-            (df_vista["D_I (%)"] > 3.0) | (pd.to_numeric(df_vista["D_V (%)"], errors="coerce").fillna(0.0) > 1.0)
-        ].copy()
-
-    if df_vista.empty:
-        st.info("No hay pozos encendidos que cumplan con los filtros seleccionados.")
-        return
-
+    df_vista = df_energ.copy()
     df_vista["Hace 30d I Texto"] = df_vista["Hace 30 días D_I (%)"].apply(
         lambda x: f"{float(x):.2f}%" if pd.notna(x) else "N/A"
     )
@@ -7464,7 +7427,7 @@ def render_pestana_energetico():
                 f"{dv_p:.2f}%" if info_p["D_V (%)"] is not None else "N/A",
                 info_p["Estado Voltaje"],
                 "#FF4C4C" if dv_p > 5.0 else ("#FFD700" if dv_p > 1.0 else "#22C55E"),
-                ico_wave,
+                ico_amarillo,
                 valor_size_px=22,
             )
         with d3:
@@ -7473,7 +7436,7 @@ def render_pestana_energetico():
                 info_p["Diagnóstico"],
                 info_p["Tendencia"],
                 "#FF4C4C" if "desbalanceados" in info_p["Diagnóstico"].lower() else ("#FF8C00" if "corriente" in info_p["Diagnóstico"].lower() else "#22C55E"),
-                ico_alert,
+                ico_rojo,
                 valor_size_px=15,
             )
         with d4:
@@ -7491,7 +7454,7 @@ def render_pestana_energetico():
                 f"{int(round(info_p['V_prom (V)']))} V" if datos_p["tiene_voltaje"] else "N/A",
                 info_p["Fase Mayor Desv. V"],
                 "#38BDF8",
-                ico_wave,
+                ico_amarillo,
                 valor_size_px=22,
             )
         with d6:
@@ -7500,7 +7463,7 @@ def render_pestana_energetico():
                 str(n_baj_p),
                 f"Mín. {int(bajones_info['min_voltaje_v'])} V" if n_baj_p > 0 else "Sin bajones",
                 "#FF4C4C" if n_baj_p > 0 else "#22C55E",
-                ico_warn,
+                ico_naranja,
                 valor_size_px=22,
             )
 
@@ -7740,4 +7703,3 @@ def render_pestana_energetico():
 
 if tab_activa == "energetico":
     render_pestana_energetico()
-
