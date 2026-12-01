@@ -7324,15 +7324,10 @@ def render_pestana_energetico():
 
     def _pintar_filas(row):
         bg_i = row["_color"]
-        bg_d = row["_color_diag"]
         estilos = []
         for col in row.index:
             if col in ("Rango", "Interpretación", "Tendencia"):
                 estilos.append(f"background-color: {bg_i}; color: #000000; font-weight: bold;")
-            elif col == "Diagnóstico":
-                estilos.append(f"background-color: {bg_d}; color: #000000; font-weight: bold;")
-            elif col in ("D_V (%)", "Hace 30 días D_V (%)"):
-                estilos.append("color: #00E5FF;")
             else:
                 estilos.append(f"color: {bg_i};")
         return estilos
@@ -7340,11 +7335,8 @@ def render_pestana_energetico():
     cols_tabla = [
         "Pozo",
         "Tendencia",
-        "Diagnóstico",
         "D_I (%)",
-        "D_V (%)",
         "Hace 30 días D_I (%)",
-        "Hace 30 días D_V (%)",
         "I1 (A)",
         "I2 (A)",
         "I3 (A)",
@@ -7355,7 +7347,7 @@ def render_pestana_energetico():
     ]
 
     df_tabla_mostrar = df_vista[cols_tabla].copy()
-    for col_pct in ("D_I (%)", "D_V (%)", "Hace 30 días D_I (%)", "Hace 30 días D_V (%)"):
+    for col_pct in ("D_I (%)", "Hace 30 días D_I (%)"):
         df_tabla_mostrar[col_pct] = df_tabla_mostrar[col_pct].apply(
             lambda x: f"{float(x):.2f}" if pd.notna(x) else "N/A"
         )
@@ -7456,9 +7448,9 @@ def render_pestana_energetico():
             )
         with d6:
             _render_tarjeta_hud(
-                "BAJONES CFE",
+                "PERDIDA DE ENERGIA DE CFE",
                 str(n_baj_p),
-                f"Mín. {int(bajones_info['min_voltaje_v'])} V" if n_baj_p > 0 else "Sin bajones",
+                f"Mín. {int(bajones_info['min_voltaje_v'])} V" if n_baj_p > 0 else "Sin pérdida",
                 "#FF4C4C" if n_baj_p > 0 else "#22C55E",
                 ico_naranja,
                 valor_size_px=22,
@@ -7685,6 +7677,7 @@ def render_pestana_energetico():
             mime="application/pdf",
             key=f"btn_pdf_{pozo_elegido}",
         )
+
 
 if tab_activa == "energetico":
     render_pestana_energetico()
