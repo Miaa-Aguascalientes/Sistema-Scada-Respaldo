@@ -6153,31 +6153,54 @@ import pandas as pd
 import plotly.express as px
 
 
-def _obtener_fuente_pozos():
-    for nombre in ("Diccionario_de_pozos", "diccionario_de_pozos"):
-        if nombre in globals() and globals()[nombre] is not None:
-            fuente = globals()[nombre]
-            if isinstance(fuente, dict) and fuente:
-                return fuente
-            if isinstance(fuente, pd.DataFrame) and not fuente.empty:
-                return {
-                    str(row.get("Pozos") or row.get("bomba") or row.get("nombre") or idx): row.to_dict()
-                    for idx, row in fuente.iterrows()
-                }
-        if "st" in globals() and hasattr(st, "session_state") and nombre in st.session_state:
-            fuente = st.session_state[nombre]
-            if isinstance(fuente, dict) and fuente:
-                return fuente
+def _cargar_tabla_diccionario_pozos() -> pd.DataFrame:
+    """Consulta la tabla SQL Diccionario_de_pozos directamente."""
+    query = "SELECT * FROM Diccionario_de_pozos"
 
-    # Respaldo con df_dic si existe en el script
-    df_respaldo = globals().get("df_dic")
-    if isinstance(df_respaldo, pd.DataFrame) and not df_respaldo.empty:
-        return {
-            str(row.get("Pozos") or row.get("bomba") or row.get("nombre") or idx): row.to_dict()
-            for idx, row in df_respaldo.iterrows()
-        }
+    # 1. Usar obtener_datos si existe en el script
+    fn_obtener = globals().get("obtener_datos")
+    if callable(fn_obtener):
+        try:
+            df_res = fn_obtener(query, "dic")
+            if isinstance(df_res, pd.DataFrame) and not df_res.empty:
+                return df_res
+        except Exception:
+            pass
 
-    return {}
+    # 2. Usar get_mysql_dic_engine si existe
+    fn_eng_dic = globals().get("get_mysql_dic_engine")
+    if callable(fn_eng_dic):
+        try:
+            eng = fn_eng_dic()
+            if eng is not None:
+                df_res = pd.read_sql(query, eng)
+                if isinstance(df_res, pd.DataFrame) and not df_res.empty:
+                    return df_res
+        except Exception:
+            pass
+
+    # 3. Usar ENGINE_DIC o get_engines si existen
+    eng_dic = globals().get("ENGINE_DIC")
+    if eng_dic is not None:
+        try:
+            df_res = pd.read_sql(query, eng_dic)
+            if isinstance(df_res, pd.DataFrame) and not df_res.empty:
+                return df_res
+        except Exception:
+            pass
+
+    fn_engines = globals().get("get_engines")
+    if callable(fn_engines):
+        try:
+            e_dic, _ = fn_engines()
+            if e_dic is not None:
+                df_res = pd.read_sql(query, e_dic)
+                if isinstance(df_res, pd.DataFrame) and not df_res.empty:
+                    return df_res
+        except Exception:
+            pass
+
+    return pd.DataFrame()
 
 
 def _desempaquetar_scada(lectura):
@@ -6205,26 +6228,31 @@ def _clasificar_separacion_corriente(sep_pct: float):
 
 
 def construir_analisis_corrientes_pozos():
-    dic_pozos = _obtener_fuente_pozos()
-    if not dic_pozos:
-        return pd.DataFrame(), "No se encontró `Diccionario_de_pozos` ni `df_dic` con datos en este punto del script."
+    df_dic_pozos = _cargar_tabla_diccionario_pozos()
+    if df_dic_pozos.empty:
+        return pd.DataFrame(), "No se pudo consultar la tabla SQL `Diccionario_de_pozos` desde este punto del script."
+
+    if "bomba" in df_dic_pozos.columns:
+        df_dic_pozos = df_dic_pozos[df_dic_pozos["bomba"].astype(str) != "Sin telemetria"]
 
     fn_scada = globals().get("cargar_datos_scada")
     if not callable(fn_scada):
         return pd.DataFrame(), "No se encontró la función `cargar_datos_scada` en este punto del script."
 
+    cols_amp = [c for c in ("amperaje_L1", "amperaje_L2", "amperaje_L3") if c in df_dic_pozos.columns]
+    if len(cols_amp) < 3:
+        return pd.DataFrame(), "La tabla `Diccionario_de_pozos` no contiene las columnas `amperaje_L1`, `amperaje_L2` y `amperaje_L3`."
+
     tags_a_consultar = []
-    for _, info in dic_pozos.items():
-        if not isinstance(info, dict):
-            continue
+    for _, row in df_dic_pozos.iterrows():
         for col in ("amperaje_L1", "amperaje_L2", "amperaje_L3"):
-            tag = info.get(col)
+            tag = row.get(col)
             if tag is not None and pd.notna(tag) and str(tag).strip() != "":
                 tags_a_consultar.append(str(tag).strip())
 
     tags_unicos = list(dict.fromkeys(tags_a_consultar))
     if not tags_unicos:
-        return pd.DataFrame(), "No hay nombres de tags en `amperaje_L1`, `amperaje_L2` y `amperaje_L3`."
+        return pd.DataFrame(), "No hay tags registrados en `amperaje_L1`, `amperaje_L2` y `amperaje_L3`."
 
     mapa_scada = {}
     for i in range(0, len(tags_unicos), 100):
@@ -6234,13 +6262,10 @@ def construir_analisis_corrientes_pozos():
             mapa_scada.update(res_lote)
 
     if not mapa_scada:
-        return pd.DataFrame(), f"`cargar_datos_scada` no devolvió registros para {len(tags_unicos)} tags consultados."
+        return pd.DataFrame(), f"`cargar_datos_scada` no regresó valores para los {len(tags_unicos)} tags consultados."
 
     registros = []
-    for pozo_key, info in dic_pozos.items():
-        if not isinstance(info, dict):
-            continue
-
+    for idx, info in df_dic_pozos.iterrows():
         tag_l1 = str(info.get("amperaje_L1") or "").strip()
         tag_l2 = str(info.get("amperaje_L2") or "").strip()
         tag_l3 = str(info.get("amperaje_L3") or "").strip()
@@ -6260,7 +6285,7 @@ def construir_analisis_corrientes_pozos():
         rango_txt, color_hex = _clasificar_separacion_corriente(max_desb)
 
         fecha_lectura = next((f for f in (f1, f2, f3) if f and f != "N/A"), "N/A")
-        nombre_pozo = str(info.get("Pozos") or info.get("nombre") or info.get("bomba") or pozo_key)
+        nombre_pozo = str(info.get("Pozos") or info.get("bomba") or idx)
 
         registros.append({
             "Pozo": nombre_pozo,
