@@ -6146,7 +6146,7 @@ elif tab_activa == "tanques":
     renderizar_pestana_tanques()    
     
 # ==============================================================================
-# PESTAÑA 4: ANALISIS ENERGETICO (INFORME EJECUTIVO + BAJONES CFE + PDF)
+# PESTAÑA 4: ANALISIS ENERGETICO (CARGA RAPIDA + INFORME EJECUTIVO + PDF)
 # ==============================================================================
 
 from datetime import datetime, timedelta
@@ -6301,7 +6301,6 @@ def _fase_mayor_desviacion(
 
 
 def _detectar_bajones_cfe(df_hist: pd.DataFrame, caida_min_pct: float = 15.0) -> dict:
-    """Detecta eventos de bajones de voltaje en la serie histórica del pozo (agrupando caídas contiguas)."""
     resultado = {
         "total_bajones": 0,
         "min_voltaje_v": 0,
@@ -6319,7 +6318,6 @@ def _detectar_bajones_cfe(df_hist: pd.DataFrame, caida_min_pct: float = 15.0) ->
     v_min_fase = v_mat.min(axis=1)
     v_prom_serie = pd.to_numeric(df_hist.get("V_prom (V)"), errors="coerce")
 
-    # Referencia base de operación normal: percentil 75 o mediana de voltajes positivos
     validos = v_prom_serie[v_prom_serie > 50]
     if validos.empty:
         validos = v_min_fase[v_min_fase > 50]
@@ -6393,7 +6391,6 @@ def _detectar_bajones_cfe(df_hist: pd.DataFrame, caida_min_pct: float = 15.0) ->
 
 
 def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, bajones_info: dict, resumen_texto: str) -> bytes:
-    """Genera un PDF en memoria listo para descargar desde Streamlit."""
     fecha_emision = datetime.now().strftime("%d/%m/%Y %H:%M")
     v1_str = f"{int(round(info_p['V_L1 (V)']))} V"
     v2_str = f"{int(round(info_p['V_L2 (V)']))} V"
@@ -6457,7 +6454,7 @@ def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, bajones_info:
             ["Desbalance Corriente (D_I)", f"{info_p['D_I (%)']:.2f}%", "Desbalance Voltaje (D_V)", dv_str],
             ["Corrientes L1 / L2 / L3", f"{info_p['I1 (A)']:.2f} / {info_p['I2 (A)']:.2f} / {info_p['I3 (A)']:.2f} A", "Voltajes V_L1 / V_L2 / V_L3", f"{v1_str} / {v2_str} / {v3_str}"],
             ["Corriente Promedio", f"{info_p['I_prom (A)']:.2f} A", "Voltaje Promedio", vprom_str],
-            ["Bajones de Energía CFE (30d)", f"{n_bajones} eventos", "Mínimo Registrado en Bajón", f"{min_v_bajon} V" if n_bajones > 0 else "N/A"],
+            ["Bajones de Energía CFE", f"{n_bajones} eventos", "Mínimo Registrado en Bajón", f"{min_v_bajon} V" if n_bajones > 0 else "N/A"],
         ]
         t = Table(tabla_datos, colWidths=[135, 125, 135, 135])
         t.setStyle(
@@ -6481,7 +6478,6 @@ def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, bajones_info:
         doc.build(story)
         return buf.getvalue()
     except Exception:
-        # Respaldo PDF básico sin dependencias externas
         lineas = [
             f"Informe Ejecutivo Electrico - Pozo {pozo_nombre}",
             f"Fecha emision: {fecha_emision}",
@@ -6494,7 +6490,7 @@ def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, bajones_info:
         ]
         cuerpo_pdf = "\n".join(lineas).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
         stream_content = f"BT /F1 10 Tf 40 740 Td 14 TL ({cuerpo_pdf}) Tj ET"
-        pdf_raw = (
+        return (
             "%PDF-1.4\n"
             "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
             "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
@@ -6504,7 +6500,6 @@ def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, bajones_info:
             "xref\n0 6\n0000000000 65535 f \n"
             "trailer << /Size 6 /Root 1 0 R >>\nstartxref\n0\n%%EOF"
         ).encode("latin-1", errors="replace")
-        return pdf_raw
 
 
 def _obtener_engine_scada():
@@ -6583,8 +6578,8 @@ def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
         return pd.DataFrame()
 
     frames = []
-    for i in range(0, len(tags_lista), 200):
-        lote = tags_lista[i : i + 200]
+    for i in range(0, len(tags_lista), 300):
+        lote = tags_lista[i : i + 300]
         tags_sql = _sql_in_list(lote)
         if not tags_sql:
             continue
@@ -6593,8 +6588,8 @@ def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
             FROM vfitagnumhistory h
             JOIN VfiTagRef r ON h.GATEID = r.GATEID
             WHERE r.NAME IN ({tags_sql})
-              AND h.FECHA >= DATE_SUB(NOW(), INTERVAL 30 DAY) - INTERVAL 2 HOUR
-              AND h.FECHA <= DATE_SUB(NOW(), INTERVAL 30 DAY) + INTERVAL 2 HOUR
+              AND h.FECHA >= DATE_SUB(NOW(), INTERVAL 30 DAY) - INTERVAL 1 HOUR
+              AND h.FECHA <= DATE_SUB(NOW(), INTERVAL 30 DAY) + INTERVAL 1 HOUR
         """
         try:
             df_lote = pd.read_sql(query, engine)
@@ -6651,7 +6646,6 @@ def _cargar_serie_pozo_30d(
         JOIN VfiTagRef r ON h.GATEID = r.GATEID
         WHERE r.NAME IN ({tags_sql})
           AND h.FECHA >= DATE_SUB(NOW(), INTERVAL 30 DAY)
-        ORDER BY h.FECHA ASC
     """
     try:
         df_h = pd.read_sql(query, engine)
@@ -6764,8 +6758,8 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
         return pd.DataFrame(), {}, {}, "No hay tags de corriente ni voltaje (`voltaje_L1`, `voltaje_L2`, `voltaje_L3`) configurados."
 
     mapa_scada = {}
-    for i in range(0, len(tags_unicos), 200):
-        lote = tags_unicos[i : i + 200]
+    for i in range(0, len(tags_unicos), 300):
+        lote = tags_unicos[i : i + 300]
         res_lote = fn_scada(lote)
         if isinstance(res_lote, dict):
             mapa_scada.update(res_lote)
@@ -6881,6 +6875,7 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
                 "Diagnóstico": diagnostico_corto,
                 "Detalle Diagnóstico": diagnostico_detalle,
                 "Interpretación": interpretacion,
+                "Rango": rango_txt,
                 "Tendencia": tendencia_txt,
                 "Fase Mayor Desv. I": fase_critica_i,
                 "Fase Mayor Desv. V": fase_critica_v,
@@ -6945,8 +6940,14 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
 def render_pestana_energetico():
     st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
 
+    cargar_ref_30d = st.checkbox(
+        "Cargar comparativa y tendencia de hace 30 días en tabla general",
+        value=False,
+        key="chk_ref_30d_energetico",
+    )
+
     df_energ, meta_pozos, diag_info, motivo_vacio = construir_analisis_corrientes_pozos(
-        incluir_ref_30d=True
+        incluir_ref_30d=cargar_ref_30d
     )
 
     if df_energ.empty or not meta_pozos:
@@ -7156,7 +7157,7 @@ def render_pestana_energetico():
     st.divider()
     st.markdown("#### 🔍 Análisis en Particular del Pozo Seleccionado (Corrientes y Voltajes)")
 
-    c_sel, c_umbral = st.columns([0.70, 0.30])
+    c_sel, c_umbral, c_btn = st.columns([0.55, 0.25, 0.20])
     lista_pozos_sel = df_energ["Pozo"].tolist()
     with c_sel:
         pozo_elegido = st.selectbox(
@@ -7173,20 +7174,26 @@ def render_pestana_energetico():
             step=5.0,
             key="umbral_bajon_cfe_pct",
         )
+    with c_btn:
+        st.write("")
+        cargar_hist_pozo = st.button("Cargar histórico 30d", key="btn_cargar_hist_pozo_30d", use_container_width=True)
 
     if pozo_elegido and pozo_elegido in meta_pozos:
         datos_p = meta_pozos[pozo_elegido]
         info_p = datos_p["actual"]
 
-        df_hist_p = _cargar_serie_pozo_30d(
-            datos_p["t1"],
-            datos_p["t2"],
-            datos_p["t3"],
-            datos_p["tv1"],
-            datos_p["tv2"],
-            datos_p["tv3"],
-            freq_agrupacion="1h",
-        )
+        cache_hist_key = f"hist_30d_{pozo_elegido}"
+        if cargar_hist_pozo or cache_hist_key not in st.session_state:
+            st.session_state[cache_hist_key] = _cargar_serie_pozo_30d(
+                datos_p["t1"],
+                datos_p["t2"],
+                datos_p["t3"],
+                datos_p["tv1"],
+                datos_p["tv2"],
+                datos_p["tv3"],
+                freq_agrupacion="1h",
+            )
+        df_hist_p = st.session_state.get(cache_hist_key, pd.DataFrame())
         bajones_info = _detectar_bajones_cfe(df_hist_p, caida_min_pct=float(umbral_bajon_pct))
 
         d1, d2, d3, d4, d5, d6 = st.columns(6)
@@ -7356,22 +7363,26 @@ def render_pestana_energetico():
 
             st.plotly_chart(fig_det, use_container_width=True)
 
-        # --- INFORME EJECUTIVO EN PANTALLA + DESCARGA EN PDF (EN LUGAR DE LA TABLA) ---
         st.markdown("#### 📄 Informe Ejecutivo de Situación del Pozo")
         n_baj = int(bajones_info["total_bajones"])
         min_vb = int(bajones_info["min_voltaje_v"])
         max_cp = float(bajones_info["max_caida_pct"])
+        rango_actual_txt = info_p.get("Rango") or _clasificar_desbalance_corriente(info_p["D_I (%)"])[0]
 
-        resumen_ejecutivo = (
-            f"El pozo **{pozo_elegido}** opera actualmente con corriente promedio de **{info_p['I_prom (A)']:.2f} A** "
-            f"(L1: {info_p['I1 (A)']:.2f} A, L2: {info_p['I2 (A)']:.2f} A, L3: {info_p['I3 (A)']:.2f} A) y un desbalance de corriente "
-            f"de **{info_p['D_I (%)']:.2f}%** ({info_p['Rango']}). En tensión trifásica registra promedio de "
-            f"**{int(round(info_p['V_prom (V)']))} V** (V_L1: {int(round(info_p['V_L1 (V)']))} V, "
-            f"V_L2: {int(round(info_p['V_L2 (V)']))} V, V_L3: {int(round(info_p['V_L3 (V)']))} V) con desbalance de voltaje de "
-            f"**{info_p['D_V (%)']:.2f}%**." if info_p["D_V (%)"] is not None else
-            f"El pozo **{pozo_elegido}** opera actualmente con corriente promedio de **{info_p['I_prom (A)']:.2f} A** "
-            f"y desbalance de corriente de **{info_p['D_I (%)']:.2f}%** ({info_p['Rango']})."
-        )
+        if info_p["D_V (%)"] is not None:
+            resumen_ejecutivo = (
+                f"El pozo **{pozo_elegido}** opera actualmente con corriente promedio de **{info_p['I_prom (A)']:.2f} A** "
+                f"(L1: {info_p['I1 (A)']:.2f} A, L2: {info_p['I2 (A)']:.2f} A, L3: {info_p['I3 (A)']:.2f} A) y un desbalance de corriente "
+                f"de **{info_p['D_I (%)']:.2f}%** ({rango_actual_txt}). En tensión trifásica registra promedio de "
+                f"**{int(round(info_p['V_prom (V)']))} V** (V_L1: {int(round(info_p['V_L1 (V)']))} V, "
+                f"V_L2: {int(round(info_p['V_L2 (V)']))} V, V_L3: {int(round(info_p['V_L3 (V)']))} V) con desbalance de voltaje de "
+                f"**{info_p['D_V (%)']:.2f}%**."
+            )
+        else:
+            resumen_ejecutivo = (
+                f"El pozo **{pozo_elegido}** opera actualmente con corriente promedio de **{info_p['I_prom (A)']:.2f} A** "
+                f"y desbalance de corriente de **{info_p['D_I (%)']:.2f}%** ({rango_actual_txt})."
+            )
 
         situacion_cfe_txt = (
             f"Se identificaron **{n_baj} bajones de energía de CFE** en la ventana analizada (caída >= {float(umbral_bajon_pct):.0f}%), "
