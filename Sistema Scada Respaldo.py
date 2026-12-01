@@ -6146,10 +6146,11 @@ elif tab_activa == "tanques":
     renderizar_pestana_tanques()    
     
 # ==============================================================================
-# PESTAÑA 4: ANALISIS ENERGETICO (CORRIENTES L1/L2/L3 + VOLTAJES SIN DECIMALES)
+# PESTAÑA 4: ANALISIS ENERGETICO (INFORME EJECUTIVO + BAJONES CFE + PDF)
 # ==============================================================================
 
 from datetime import datetime, timedelta
+import io
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -6235,24 +6236,24 @@ def _diagnosticar_voltaje_vs_corriente(dv_pct: float, di_pct: float):
 
     if volt_desb and corr_desb:
         return (
-            "Suministro / Red o Instalación",
-            "Desbalance de voltaje (>1%) y corriente (>3%): revisar suministro/transformador y derivaciones/conexiones.",
+            "Voltaje y corriente desbalanceados",
+            "Desbalance de voltaje (>1%) y corriente (>3%): revisar red/transformador y conexiones/equipo del pozo.",
             "#FF4C4C",
         )
     if volt_desb and not corr_desb:
         return (
-            "Suministro / Red Eléctrica",
-            "Desbalance de voltaje (>1%) con corriente balanceada (<=3%): revisar calidad de tensión en acometida/transformador.",
+            "Solo voltaje desbalanceado",
+            "Desbalance de voltaje (>1%) con corriente balanceada (<=3%): revisar calidad de tensión en acometida o transformador.",
             "#FFD700",
         )
     if not volt_desb and corr_desb:
         return (
-            "Motor, Conexiones o Carga",
-            "Voltaje balanceado (<=1%) con corriente desbalanceada (>3%): investigar motor, arrancador, cableado o carga hidráulica.",
+            "Solo corriente desbalanceada",
+            "Voltaje balanceado (<=1%) con corriente desbalanceada (>3%): revisar motor, arrancador, cableado o carga hidráulica.",
             "#FF8C00",
         )
     return (
-        "Sin anomalía detectada",
+        "Balanceado",
         "Voltaje (<=1%) y corriente (<=3%) dentro de rangos normales.",
         "#00FF00",
     )
@@ -6297,6 +6298,213 @@ def _fase_mayor_desviacion(
     if sin_decimales:
         return f"{fase_max} ({int(round(vals[fase_max]))} V, {sentido})"
     return f"{fase_max} ({vals[fase_max]:.2f} A, {sentido})"
+
+
+def _detectar_bajones_cfe(df_hist: pd.DataFrame, caida_min_pct: float = 15.0) -> dict:
+    """Detecta eventos de bajones de voltaje en la serie histórica del pozo (agrupando caídas contiguas)."""
+    resultado = {
+        "total_bajones": 0,
+        "min_voltaje_v": 0,
+        "max_caida_pct": 0.0,
+        "fechas_resumen": [],
+    }
+    if df_hist is None or df_hist.empty:
+        return resultado
+
+    cols_v = [c for c in ("V_L1 (V)", "V_L2 (V)", "V_L3 (V)") if c in df_hist.columns]
+    if not cols_v:
+        return resultado
+
+    v_mat = df_hist[cols_v].apply(pd.to_numeric, errors="coerce")
+    v_min_fase = v_mat.min(axis=1)
+    v_prom_serie = pd.to_numeric(df_hist.get("V_prom (V)"), errors="coerce")
+
+    # Referencia base de operación normal: percentil 75 o mediana de voltajes positivos
+    validos = v_prom_serie[v_prom_serie > 50]
+    if validos.empty:
+        validos = v_min_fase[v_min_fase > 50]
+    if validos.empty:
+        return resultado
+
+    v_base = float(validos.median())
+    if v_base <= 0:
+        return resultado
+
+    umbral_v = v_base * (1.0 - (float(caida_min_pct) / 100.0))
+    es_bajon = (v_min_fase < umbral_v) & (v_min_fase >= 0)
+
+    eventos = []
+    en_evento = False
+    inicio_idx = None
+    min_v_evento = None
+
+    for idx_row, flag in enumerate(es_bajon.tolist()):
+        val_v = v_min_fase.iloc[idx_row]
+        if pd.isna(val_v):
+            val_v = v_base
+        if flag and not en_evento:
+            en_evento = True
+            inicio_idx = idx_row
+            min_v_evento = float(val_v)
+        elif flag and en_evento:
+            min_v_evento = min(min_v_evento, float(val_v))
+        elif not flag and en_evento:
+            en_evento = False
+            fin_idx = idx_row - 1
+            f_ini = df_hist["fecha"].iloc[inicio_idx]
+            f_fin = df_hist["fecha"].iloc[fin_idx]
+            caida_pct = max(0.0, ((v_base - min_v_evento) / v_base) * 100.0)
+            eventos.append({
+                "inicio": f_ini,
+                "fin": f_fin,
+                "min_v": int(round(min_v_evento)),
+                "caida_pct": round(caida_pct, 2),
+            })
+            inicio_idx = None
+            min_v_evento = None
+
+    if en_evento and inicio_idx is not None:
+        fin_idx = len(df_hist) - 1
+        f_ini = df_hist["fecha"].iloc[inicio_idx]
+        f_fin = df_hist["fecha"].iloc[fin_idx]
+        caida_pct = max(0.0, ((v_base - min_v_evento) / v_base) * 100.0)
+        eventos.append({
+            "inicio": f_ini,
+            "fin": f_fin,
+            "min_v": int(round(min_v_evento)),
+            "caida_pct": round(caida_pct, 2),
+        })
+
+    if not eventos:
+        return resultado
+
+    fechas_txt = []
+    for ev in eventos[-8:]:
+        fi = ev["inicio"].strftime("%d/%m/%Y %H:%M") if pd.notnull(ev["inicio"]) else "N/A"
+        ff = ev["fin"].strftime("%d/%m/%Y %H:%M") if pd.notnull(ev["fin"]) else "N/A"
+        rango_f = fi if fi == ff else f"{fi} a {ff}"
+        fechas_txt.append(f"{rango_f} (mín. {ev['min_v']} V, -{ev['caida_pct']:.1f}%)")
+
+    resultado["total_bajones"] = len(eventos)
+    resultado["min_voltaje_v"] = min(e["min_v"] for e in eventos)
+    resultado["max_caida_pct"] = max(e["caida_pct"] for e in eventos)
+    resultado["fechas_resumen"] = fechas_txt
+    return resultado
+
+
+def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, bajones_info: dict, resumen_texto: str) -> bytes:
+    """Genera un PDF en memoria listo para descargar desde Streamlit."""
+    fecha_emision = datetime.now().strftime("%d/%m/%Y %H:%M")
+    v1_str = f"{int(round(info_p['V_L1 (V)']))} V"
+    v2_str = f"{int(round(info_p['V_L2 (V)']))} V"
+    v3_str = f"{int(round(info_p['V_L3 (V)']))} V"
+    vprom_str = f"{int(round(info_p['V_prom (V)']))} V"
+    dv_str = f"{info_p['D_V (%)']:.2f}%" if info_p["D_V (%)"] is not None else "N/A"
+    n_bajones = int(bajones_info.get("total_bajones", 0))
+    min_v_bajon = int(bajones_info.get("min_voltaje_v", 0))
+    eventos_txt = bajones_info.get("fechas_resumen") or ["Sin bajones registrados en la ventana evaluada."]
+
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import letter
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+        buf = io.BytesIO()
+        doc = SimpleDocTemplate(buf, pagesize=letter, topMargin=36, bottomMargin=36, leftMargin=40, rightMargin=40)
+        styles = getSampleStyleSheet()
+        titulo_style = ParagraphStyle(
+            "TituloEjecutivo",
+            parent=styles["Heading1"],
+            fontSize=16,
+            textColor=colors.HexColor("#0B2545"),
+            spaceAfter=6,
+        )
+        sub_style = ParagraphStyle(
+            "SubEjecutivo",
+            parent=styles["Normal"],
+            fontSize=9,
+            textColor=colors.HexColor("#4A5568"),
+            spaceAfter=14,
+        )
+        sec_style = ParagraphStyle(
+            "SecEjecutivo",
+            parent=styles["Heading2"],
+            fontSize=11,
+            textColor=colors.HexColor("#0B2545"),
+            spaceBefore=10,
+            spaceAfter=4,
+        )
+        cuerpo_style = ParagraphStyle(
+            "CuerpoEjecutivo",
+            parent=styles["Normal"],
+            fontSize=10,
+            leading=14,
+            textColor=colors.HexColor("#1A202C"),
+            spaceAfter=8,
+        )
+
+        story = [
+            Paragraph(f"Informe Ejecutivo Eléctrico — Pozo {pozo_nombre}", titulo_style),
+            Paragraph(f"Emitido: {fecha_emision} | Última lectura SCADA: {info_p['Última Lectura']}", sub_style),
+            Paragraph("1. Situación General y Diagnóstico", sec_style),
+            Paragraph(resumen_texto, cuerpo_style),
+            Paragraph("2. Indicadores Clave Actuales y Calidad de Suministro (CFE)", sec_style),
+        ]
+
+        tabla_datos = [
+            ["Indicador", "Valor Actual", "Indicador", "Valor Actual"],
+            ["Desbalance Corriente (D_I)", f"{info_p['D_I (%)']:.2f}%", "Desbalance Voltaje (D_V)", dv_str],
+            ["Corrientes L1 / L2 / L3", f"{info_p['I1 (A)']:.2f} / {info_p['I2 (A)']:.2f} / {info_p['I3 (A)']:.2f} A", "Voltajes V_L1 / V_L2 / V_L3", f"{v1_str} / {v2_str} / {v3_str}"],
+            ["Corriente Promedio", f"{info_p['I_prom (A)']:.2f} A", "Voltaje Promedio", vprom_str],
+            ["Bajones de Energía CFE (30d)", f"{n_bajones} eventos", "Mínimo Registrado en Bajón", f"{min_v_bajon} V" if n_bajones > 0 else "N/A"],
+        ]
+        t = Table(tabla_datos, colWidths=[135, 125, 135, 135])
+        t.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0B2545")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, -1), 9),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E0")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F7FAFC")]),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("PADDING", (0, 0), (-1, -1), 6),
+            ])
+        )
+        story.append(t)
+        story.append(Spacer(1, 10))
+        story.append(Paragraph("3. Detalle de Bajones de Tensión Detectados", sec_style))
+        for item in eventos_txt:
+            story.append(Paragraph(f"• {item}", cuerpo_style))
+
+        doc.build(story)
+        return buf.getvalue()
+    except Exception:
+        # Respaldo PDF básico sin dependencias externas
+        lineas = [
+            f"Informe Ejecutivo Electrico - Pozo {pozo_nombre}",
+            f"Fecha emision: {fecha_emision}",
+            f"Diagnostico: {info_p['Diagnóstico']}",
+            f"D_I: {info_p['D_I (%)']:.2f}% | D_V: {dv_str}",
+            f"Corrientes L1/L2/L3: {info_p['I1 (A)']:.2f} / {info_p['I2 (A)']:.2f} / {info_p['I3 (A)']:.2f} A",
+            f"Voltajes V_L1/V_L2/V_L3: {v1_str} / {v2_str} / {v3_str} (Prom: {vprom_str})",
+            f"Bajones de energia CFE: {n_bajones}",
+            resumen_texto,
+        ]
+        cuerpo_pdf = "\n".join(lineas).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        stream_content = f"BT /F1 10 Tf 40 740 Td 14 TL ({cuerpo_pdf}) Tj ET"
+        pdf_raw = (
+            "%PDF-1.4\n"
+            "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n"
+            f"4 0 obj << /Length {len(stream_content)} >> stream\n{stream_content}\nendstream endobj\n"
+            "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+            "xref\n0 6\n0000000000 65535 f \n"
+            "trailer << /Size 6 /Root 1 0 R >>\nstartxref\n0\n%%EOF"
+        ).encode("latin-1", errors="replace")
+        return pdf_raw
 
 
 def _obtener_engine_scada():
@@ -6363,7 +6571,6 @@ def _extraer_voltajes_pozo(info: dict) -> tuple[str, str, str]:
 
 @st.cache_data(ttl=1800)
 def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
-    """Consulta rápida alrededor de hace 30 días (30d ± 12h) para calcular comparativa y tendencia."""
     if not tags_tuple:
         return pd.DataFrame()
 
@@ -6376,8 +6583,8 @@ def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
         return pd.DataFrame()
 
     frames = []
-    for i in range(0, len(tags_lista), 150):
-        lote = tags_lista[i : i + 150]
+    for i in range(0, len(tags_lista), 200):
+        lote = tags_lista[i : i + 200]
         tags_sql = _sql_in_list(lote)
         if not tags_sql:
             continue
@@ -6386,8 +6593,8 @@ def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
             FROM vfitagnumhistory h
             JOIN VfiTagRef r ON h.GATEID = r.GATEID
             WHERE r.NAME IN ({tags_sql})
-              AND h.FECHA >= DATE_SUB(NOW(), INTERVAL 30 DAY) - INTERVAL 12 HOUR
-              AND h.FECHA <= DATE_SUB(NOW(), INTERVAL 30 DAY) + INTERVAL 12 HOUR
+              AND h.FECHA >= DATE_SUB(NOW(), INTERVAL 30 DAY) - INTERVAL 2 HOUR
+              AND h.FECHA <= DATE_SUB(NOW(), INTERVAL 30 DAY) + INTERVAL 2 HOUR
         """
         try:
             df_lote = pd.read_sql(query, engine)
@@ -6421,9 +6628,8 @@ def _cargar_serie_pozo_30d(
     t_v1: str = "",
     t_v2: str = "",
     t_v3: str = "",
-    freq_agrupacion: str = "30min",
+    freq_agrupacion: str = "1h",
 ) -> pd.DataFrame:
-    """Carga el histórico de 30 días de un pozo agregado a 30min para corrientes y voltajes."""
     engine = _obtener_engine_scada()
     if not engine:
         return pd.DataFrame()
@@ -6558,8 +6764,8 @@ def construir_analisis_corrientes_pozos(incluir_ref_30d: bool = True):
         return pd.DataFrame(), {}, {}, "No hay tags de corriente ni voltaje (`voltaje_L1`, `voltaje_L2`, `voltaje_L3`) configurados."
 
     mapa_scada = {}
-    for i in range(0, len(tags_unicos), 150):
-        lote = tags_unicos[i : i + 150]
+    for i in range(0, len(tags_unicos), 200):
+        lote = tags_unicos[i : i + 200]
         res_lote = fn_scada(lote)
         if isinstance(res_lote, dict):
             mapa_scada.update(res_lote)
@@ -6759,7 +6965,10 @@ def render_pestana_energetico():
     k2.metric("Normal D_I (0–3%)", int((df_energ["D_I (%)"] <= 3.0).sum()))
     k3.metric("Atención / Anomalía D_I (>3%)", int((df_energ["D_I (%)"] > 3.0).sum()))
     k4.metric("Desbalance Voltaje D_V (>1%)", int((dv_validos > 1.0).sum()))
-    k5.metric("Posible Falla Red / Inst.", int(df_energ["Diagnóstico"].isin(["Suministro / Red o Instalación", "Suministro / Red Eléctrica"]).sum()))
+    k5.metric(
+        "Con Desbalance Voltaje",
+        int(df_energ["Diagnóstico"].isin(["Voltaje y corriente desbalanceados", "Solo voltaje desbalanceado"]).sum()),
+    )
 
     c_fil1, c_fil2, c_fil3 = st.columns([0.45, 0.30, 0.25])
     opciones_rango = [
@@ -6944,22 +7153,43 @@ def render_pestana_energetico():
         hide_index=True,
     )
 
-    # --- ANALISIS EN PARTICULAR DEL POZO SELECCIONADO (SIEMPRE VISIBLE) ---
     st.divider()
     st.markdown("#### 🔍 Análisis en Particular del Pozo Seleccionado (Corrientes y Voltajes)")
 
+    c_sel, c_umbral = st.columns([0.70, 0.30])
     lista_pozos_sel = df_energ["Pozo"].tolist()
-    pozo_elegido = st.selectbox(
-        "Selecciona un pozo para ver su análisis en particular",
-        options=lista_pozos_sel,
-        key="pozo_analisis_energetico_30d",
-    )
+    with c_sel:
+        pozo_elegido = st.selectbox(
+            "Selecciona un pozo para ver su análisis en particular",
+            options=lista_pozos_sel,
+            key="pozo_analisis_energetico_30d",
+        )
+    with c_umbral:
+        umbral_bajon_pct = st.number_input(
+            "Umbral caída bajón CFE (%)",
+            min_value=5.0,
+            max_value=80.0,
+            value=15.0,
+            step=5.0,
+            key="umbral_bajon_cfe_pct",
+        )
 
     if pozo_elegido and pozo_elegido in meta_pozos:
         datos_p = meta_pozos[pozo_elegido]
         info_p = datos_p["actual"]
 
-        d1, d2, d3, d4, d5 = st.columns(5)
+        df_hist_p = _cargar_serie_pozo_30d(
+            datos_p["t1"],
+            datos_p["t2"],
+            datos_p["t3"],
+            datos_p["tv1"],
+            datos_p["tv2"],
+            datos_p["tv3"],
+            freq_agrupacion="1h",
+        )
+        bajones_info = _detectar_bajones_cfe(df_hist_p, caida_min_pct=float(umbral_bajon_pct))
+
+        d1, d2, d3, d4, d5, d6 = st.columns(6)
         d1.metric("Desbalance Corriente (D_I)", f"{info_p['D_I (%)']:.2f}%")
         d2.metric(
             "Desbalance Voltaje (D_V)",
@@ -6971,6 +7201,12 @@ def render_pestana_energetico():
             "Voltaje Promedio",
             f"{int(round(info_p['V_prom (V)']))} V" if datos_p["tiene_voltaje"] else "N/A",
         )
+        d6.metric(
+            "Bajones Energía CFE",
+            f"{int(bajones_info['total_bajones'])}",
+            delta=f"Mín. {int(bajones_info['min_voltaje_v'])} V" if bajones_info["total_bajones"] > 0 else "Sin bajones",
+            delta_color="inverse" if bajones_info["total_bajones"] > 0 else "off",
+        )
 
         st.info(f"**Diagnóstico eléctrico:** {info_p['Detalle Diagnóstico']}")
         st.caption(
@@ -6981,15 +7217,6 @@ def render_pestana_energetico():
             f"**Tags I:** `{info_p['Tags I']}` | **Tags V:** `{info_p['Tags V']}` ({info_p['Última Lectura']})"
         )
 
-        df_hist_p = _cargar_serie_pozo_30d(
-            datos_p["t1"],
-            datos_p["t2"],
-            datos_p["t3"],
-            datos_p["tv1"],
-            datos_p["tv2"],
-            datos_p["tv3"],
-            freq_agrupacion="30min",
-        )
         if not df_hist_p.empty:
             fig_det = make_subplots(
                 rows=4,
@@ -7129,44 +7356,60 @@ def render_pestana_energetico():
 
             st.plotly_chart(fig_det, use_container_width=True)
 
-            df_tabla_hist = df_hist_p.sort_values("fecha", ascending=False).copy()
-            df_tabla_hist["Fecha / Hora"] = df_tabla_hist["fecha"].apply(
-                lambda t: t.strftime("%d/%m/%Y %H:%M") if pd.notnull(t) else "N/A"
-            )
-            cols_hist_ver = [
-                "Fecha / Hora",
-                "L1 (A)",
-                "L2 (A)",
-                "L3 (A)",
-                "I_prom (A)",
-                "D_I (%)",
-                "V_L1 (V)",
-                "V_L2 (V)",
-                "V_L3 (V)",
-                "V_prom (V)",
-                "D_V (%)",
-            ]
-            st.dataframe(
-                df_tabla_hist[cols_hist_ver]
-                .style
-                .format({
-                    "L1 (A)": "{:.2f}",
-                    "L2 (A)": "{:.2f}",
-                    "L3 (A)": "{:.2f}",
-                    "I_prom (A)": "{:.2f}",
-                    "D_I (%)": "{:.2f}",
-                    "V_L1 (V)": "{:.0f}",
-                    "V_L2 (V)": "{:.0f}",
-                    "V_L3 (V)": "{:.0f}",
-                    "V_prom (V)": "{:.0f}",
-                    "D_V (%)": "{:.2f}",
-                })
-                .set_properties(**{"text-align": "center"}),
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.info(f"No se encontraron registros históricos en `vfitagnumhistory` para los tags de `{pozo_elegido}`.")
+        # --- INFORME EJECUTIVO EN PANTALLA + DESCARGA EN PDF (EN LUGAR DE LA TABLA) ---
+        st.markdown("#### 📄 Informe Ejecutivo de Situación del Pozo")
+        n_baj = int(bajones_info["total_bajones"])
+        min_vb = int(bajones_info["min_voltaje_v"])
+        max_cp = float(bajones_info["max_caida_pct"])
+
+        resumen_ejecutivo = (
+            f"El pozo **{pozo_elegido}** opera actualmente con corriente promedio de **{info_p['I_prom (A)']:.2f} A** "
+            f"(L1: {info_p['I1 (A)']:.2f} A, L2: {info_p['I2 (A)']:.2f} A, L3: {info_p['I3 (A)']:.2f} A) y un desbalance de corriente "
+            f"de **{info_p['D_I (%)']:.2f}%** ({info_p['Rango']}). En tensión trifásica registra promedio de "
+            f"**{int(round(info_p['V_prom (V)']))} V** (V_L1: {int(round(info_p['V_L1 (V)']))} V, "
+            f"V_L2: {int(round(info_p['V_L2 (V)']))} V, V_L3: {int(round(info_p['V_L3 (V)']))} V) con desbalance de voltaje de "
+            f"**{info_p['D_V (%)']:.2f}%**." if info_p["D_V (%)"] is not None else
+            f"El pozo **{pozo_elegido}** opera actualmente con corriente promedio de **{info_p['I_prom (A)']:.2f} A** "
+            f"y desbalance de corriente de **{info_p['D_I (%)']:.2f}%** ({info_p['Rango']})."
+        )
+
+        situacion_cfe_txt = (
+            f"Se identificaron **{n_baj} bajones de energía de CFE** en la ventana analizada (caída >= {float(umbral_bajon_pct):.0f}%), "
+            f"alcanzando un mínimo de **{min_vb} V** y caída máxima de **{max_cp:.1f}%**."
+            if n_baj > 0
+            else f"No se detectaron bajones de energía de CFE por encima del umbral configurado ({float(umbral_bajon_pct):.0f}%)."
+        )
+
+        st.markdown(
+            f"""
+            <div style="background-color:#081421; border:1px solid #00d4ff; border-radius:8px; padding:16px; color:#ffffff;">
+                <p style="margin:0 0 8px 0;"><b>Estado y Diagnóstico:</b> {info_p['Diagnóstico']} — {info_p['Detalle Diagnóstico']}</p>
+                <p style="margin:0 0 8px 0;"><b>Situación Operativa:</b> {resumen_ejecutivo}</p>
+                <p style="margin:0 0 8px 0;"><b>Calidad de Suministro (CFE):</b> {situacion_cfe_txt}</p>
+                <p style="margin:0;"><b>Tendencia 30 días:</b> {info_p['Tendencia']} | <b>Fase mayor desv. corriente:</b> {info_p['Fase Mayor Desv. I']} | <b>Fase mayor desv. voltaje:</b> {info_p['Fase Mayor Desv. V']}</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if bajones_info["fechas_resumen"]:
+            st.markdown("**Eventos de bajón de voltaje detectados:**")
+            for ev_txt in bajones_info["fechas_resumen"]:
+                st.markdown(f"- {ev_txt}")
+
+        pdf_bytes = _generar_pdf_informe_ejecutivo(
+            pozo_nombre=pozo_elegido,
+            info_p=info_p,
+            bajones_info=bajones_info,
+            resumen_texto=f"{info_p['Diagnóstico']}: {resumen_ejecutivo.replace('**', '')} {situacion_cfe_txt.replace('**', '')}",
+        )
+        st.download_button(
+            label="📥 Descargar Informe Ejecutivo en PDF",
+            data=pdf_bytes,
+            file_name=f"informe_ejecutivo_{str(pozo_elegido).replace(' ', '_')}.pdf",
+            mime="application/pdf",
+            key=f"btn_pdf_{pozo_elegido}",
+        )
 
 
 if tab_activa == "energetico":
