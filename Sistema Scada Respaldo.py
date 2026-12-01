@@ -6750,9 +6750,4 @@ def _renderizar_pestana_4_analisis_energetico():
             st.info(f"No se encontraron registros históricos en `vfitagnumhistory` para los tags de `{pozo_elegido}`.")
 
 
-# --- LLAMADA EXCLUSIVA PARA LA PESTAÑA 4 ---
-# Coloca esta llamada únicamente dentro del bloque `with tab4:` (o de tu pestaña 4)
-# para que nunca se renderice en otras pestañas ni en el programa principal.
-if "tab4" in globals():
-    with tab4:
-        _renderizar_pestana_4_analisis_energetico()
+
