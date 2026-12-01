@@ -6271,7 +6271,6 @@ def _cargar_referencia_hace_30d_lotes(tags_tuple: tuple) -> pd.DataFrame:
     df_all = pd.concat(frames, ignore_index=True)
     target_30d = datetime.now() - timedelta(days=30)
     df_all["diff_30d"] = (df_all["fecha"] - target_30d).abs()
-    # Conserva por tag la lectura más cercana al día -30
     df_cerca = (
         df_all.sort_values("diff_30d")
         .groupby("tag", as_index=False)
@@ -6315,7 +6314,6 @@ def _cargar_serie_pozo_30d(t1: str, t2: str, t3: str) -> pd.DataFrame:
     if df_h.empty:
         return pd.DataFrame()
 
-    # Agrupa por minuto para reducir ruido de marcas de tiempo distintas en L1/L2/L3
     df_h["minuto"] = df_h["fecha"].dt.floor("1min")
     piv = df_h.pivot_table(index="minuto", columns="tag", values="valor", aggfunc="mean").sort_index()
     if piv.empty:
@@ -6406,7 +6404,6 @@ def construir_analisis_corrientes_pozos():
         i2, f2, ok2 = _desempaquetar_scada(mapa_scada.get(t2))
         i3, f3, ok3 = _desempaquetar_scada(mapa_scada.get(t3))
 
-        # Excluir pozos apagados
         if not (ok1 or ok2 or ok3):
             continue
         if i1 <= 0.5 and i2 <= 0.5 and i3 <= 0.5:
@@ -6475,276 +6472,277 @@ def construir_analisis_corrientes_pozos():
     return df_out, meta_pozos, ""
 
 
-# --- PESTAÑA 4: ANÁLISIS ENERGÉTICO DE CORRIENTES DE POZOS ---
-st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos Encendidos (L1 / L2 / L3)")
+elif tab_activa == "energetico":
+    st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos Encendidos (L1 / L2 / L3)")
 
-df_energ, meta_pozos, motivo_vacio = construir_analisis_corrientes_pozos()
+    df_energ, meta_pozos, motivo_vacio = construir_analisis_corrientes_pozos()
 
-if df_energ.empty or not meta_pozos:
-    st.warning(motivo_vacio or "No hay pozos encendidos con lecturas activas de corriente en este momento.")
-else:
-    k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Pozos Encendidos", len(df_energ))
-    k2.metric("Normal (0–3%)", int((df_energ["D_I (%)"] <= 3.0).sum()))
-    k3.metric("Atención (3–5%)", int(((df_energ["D_I (%)"] > 3.0) & (df_energ["D_I (%)"] <= 5.0)).sum()))
-    k4.metric("Anomalía (5–10%)", int(((df_energ["D_I (%)"] > 5.0) & (df_energ["D_I (%)"] <= 10.0)).sum()))
-    k5.metric("Crítico (> 10%)", int((df_energ["D_I (%)"] > 10.0).sum()))
+    if df_energ.empty or not meta_pozos:
+        st.warning(motivo_vacio or "No hay pozos encendidos con lecturas activas de corriente en este momento.")
+    else:
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Pozos Encendidos", len(df_energ))
+        k2.metric("Normal (0–3%)", int((df_energ["D_I (%)"] <= 3.0).sum()))
+        k3.metric("Atención (3–5%)", int(((df_energ["D_I (%)"] > 3.0) & (df_energ["D_I (%)"] <= 5.0)).sum()))
+        k4.metric("Anomalía (5–10%)", int(((df_energ["D_I (%)"] > 5.0) & (df_energ["D_I (%)"] <= 10.0)).sum()))
+        k5.metric("Crítico (> 10%)", int((df_energ["D_I (%)"] > 10.0).sum()))
 
-    c_fil1, c_fil2 = st.columns([0.75, 0.25])
-    opciones_rango = [
-        "0–3 % (Normal)",
-        "3–5 % (Atención)",
-        "5–10 % (Anomalía)",
-        "> 10 % (Crítico)",
-    ]
-    with c_fil1:
-        seleccion_rango = st.multiselect(
-            "Filtrar por clasificación de desbalance (D_I)",
-            opciones_rango,
-            default=opciones_rango,
+        c_fil1, c_fil2 = st.columns([0.75, 0.25])
+        opciones_rango = [
+            "0–3 % (Normal)",
+            "3–5 % (Atención)",
+            "5–10 % (Anomalía)",
+            "> 10 % (Crítico)",
+        ]
+        with c_fil1:
+            seleccion_rango = st.multiselect(
+                "Filtrar por clasificación de desbalance (D_I)",
+                opciones_rango,
+                default=opciones_rango,
+            )
+        with c_fil2:
+            solo_con_desbalance = st.toggle("Solo D_I > 3 %", value=False)
+
+        df_vista = df_energ[df_energ["Rango"].isin(seleccion_rango)].copy()
+        if solo_con_desbalance:
+            df_vista = df_vista[df_vista["D_I (%)"] > 3.0].copy()
+
+        df_vista["Hace 30d Texto"] = df_vista["Hace 30 días (%)"].apply(
+            lambda x: f"{x:.2f}%" if pd.notna(x) else "N/A"
         )
-    with c_fil2:
-        solo_con_desbalance = st.toggle("Solo D_I > 3 %", value=False)
 
-    df_vista = df_energ[df_energ["Rango"].isin(seleccion_rango)].copy()
-    if solo_con_desbalance:
-        df_vista = df_vista[df_vista["D_I (%)"] > 3.0].copy()
+        mapa_colores_grafica = {
+            "0–3 % (Normal)": "#00FF00",
+            "3–5 % (Atención)": "#FFD700",
+            "5–10 % (Anomalía)": "#FF8C00",
+            "> 10 % (Crítico)": "#FF0000",
+        }
 
-    df_vista["Hace 30d Texto"] = df_vista["Hace 30 días (%)"].apply(
-        lambda x: f"{x:.2f}%" if pd.notna(x) else "N/A"
-    )
+        fig_di = px.bar(
+            df_vista,
+            x="Pozo",
+            y="D_I (%)",
+            color="Rango",
+            color_discrete_map=mapa_colores_grafica,
+            custom_data=[
+                "I1 (A)",
+                "I2 (A)",
+                "I3 (A)",
+                "I_prom (A)",
+                "Desv. Máx (A)",
+                "Interpretación",
+                "Fase Mayor Desv.",
+                "Hace 30d Texto",
+                "Tendencia",
+                "Última Lectura",
+            ],
+            title="Desbalance de Corriente D_I (%) por Pozo Encendido",
+        )
+        fig_di.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", annotation_text="3% Atención")
+        fig_di.add_hline(y=5.0, line_dash="dash", line_color="#FF8C00", annotation_text="5% Anomalía")
+        fig_di.add_hline(y=10.0, line_dash="solid", line_color="#FF0000", annotation_text="10% Crítico")
 
-    mapa_colores_grafica = {
-        "0–3 % (Normal)": "#00FF00",
-        "3–5 % (Atención)": "#FFD700",
-        "5–10 % (Anomalía)": "#FF8C00",
-        "> 10 % (Crítico)": "#FF0000",
-    }
+        fig_di.update_traces(
+            hovertemplate=(
+                "<b>Pozo: %{x}</b><br>"
+                "<b>Desbalance Actual (D_I): %{y:.2f}%</b> — %{customdata[5]}<br>"
+                "<b>Hace 30 días: %{customdata[7]}</b> | Tendencia: <b>%{customdata[8]}</b><br>"
+                "────────────────────────────────────────<br>"
+                "L1: <b>%{customdata[0]:.2f} A</b> | L2: <b>%{customdata[1]:.2f} A</b> | L3: <b>%{customdata[2]:.2f} A</b><br>"
+                "Promedio (I_prom): <b>%{customdata[3]:.2f} A</b> | Desv. Máx: <b>%{customdata[4]:.2f} A</b><br>"
+                "Fase con mayor desv.: %{customdata[6]}<br>"
+                "Última lectura: %{customdata[9]}"
+                "<extra></extra>"
+            )
+        )
+        fig_di.update_layout(
+            template="plotly_dark",
+            paper_bgcolor="#000000",
+            plot_bgcolor="#081421",
+            xaxis_title="Pozo",
+            yaxis_title="Desbalance D_I (%)",
+            hovermode="closest",
+            dragmode="zoom",
+            hoverlabel=dict(
+                bgcolor="#0b1a29",
+                bordercolor="#00d4ff",
+                font=dict(color="#ffffff", size=12),
+            ),
+            xaxis=dict(tickangle=-45),
+        )
+        st.plotly_chart(fig_di, use_container_width=True)
 
-    fig_di = px.bar(
-        df_vista,
-        x="Pozo",
-        y="D_I (%)",
-        color="Rango",
-        color_discrete_map=mapa_colores_grafica,
-        custom_data=[
+        def _pintar_rango(row):
+            bg = row["_color"]
+            return [
+                f"background-color: {bg}; color: #000000; font-weight: bold;" if col in ("Rango", "Interpretación", "Tendencia") else f"color: {bg};"
+                for col in row.index
+            ]
+
+        cols_tabla = [
+            "Pozo",
+            "D_I (%)",
+            "Hace 30 días (%)",
+            "Tendencia",
             "I1 (A)",
             "I2 (A)",
             "I3 (A)",
             "I_prom (A)",
             "Desv. Máx (A)",
             "Interpretación",
+            "Rango",
             "Fase Mayor Desv.",
-            "Hace 30d Texto",
-            "Tendencia",
             "Última Lectura",
-        ],
-        title="Desbalance de Corriente D_I (%) por Pozo Encendido",
-    )
-    fig_di.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", annotation_text="3% Atención")
-    fig_di.add_hline(y=5.0, line_dash="dash", line_color="#FF8C00", annotation_text="5% Anomalía")
-    fig_di.add_hline(y=10.0, line_dash="solid", line_color="#FF0000", annotation_text="10% Crítico")
-
-    fig_di.update_traces(
-        hovertemplate=(
-            "<b>Pozo: %{x}</b><br>"
-            "<b>Desbalance Actual (D_I): %{y:.2f}%</b> — %{customdata[5]}<br>"
-            "<b>Hace 30 días: %{customdata[7]}</b> | Tendencia: <b>%{customdata[8]}</b><br>"
-            "────────────────────────────────────────<br>"
-            "L1: <b>%{customdata[0]:.2f} A</b> | L2: <b>%{customdata[1]:.2f} A</b> | L3: <b>%{customdata[2]:.2f} A</b><br>"
-            "Promedio (I_prom): <b>%{customdata[3]:.2f} A</b> | Desv. Máx: <b>%{customdata[4]:.2f} A</b><br>"
-            "Fase con mayor desv.: %{customdata[6]}<br>"
-            "Última lectura: %{customdata[9]}"
-            "<extra></extra>"
-        )
-    )
-    fig_di.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#000000",
-        plot_bgcolor="#081421",
-        xaxis_title="Pozo",
-        yaxis_title="Desbalance D_I (%)",
-        hovermode="closest",
-        dragmode="zoom",
-        hoverlabel=dict(
-            bgcolor="#0b1a29",
-            bordercolor="#00d4ff",
-            font=dict(color="#ffffff", size=12),
-        ),
-        xaxis=dict(tickangle=-45),
-    )
-    st.plotly_chart(fig_di, use_container_width=True)
-
-    def _pintar_rango(row):
-        bg = row["_color"]
-        return [
-            f"background-color: {bg}; color: #000000; font-weight: bold;" if col in ("Rango", "Interpretación", "Tendencia") else f"color: {bg};"
-            for col in row.index
         ]
+        formato_2_decimales = {
+            "I1 (A)": "{:.2f}",
+            "I2 (A)": "{:.2f}",
+            "I3 (A)": "{:.2f}",
+            "I_prom (A)": "{:.2f}",
+            "Desv. Máx (A)": "{:.2f}",
+            "D_I (%)": "{:.2f}",
+            "Hace 30 días (%)": "{:.2f}",
+        }
 
-    cols_tabla = [
-        "Pozo",
-        "D_I (%)",
-        "Hace 30 días (%)",
-        "Tendencia",
-        "I1 (A)",
-        "I2 (A)",
-        "I3 (A)",
-        "I_prom (A)",
-        "Desv. Máx (A)",
-        "Interpretación",
-        "Rango",
-        "Fase Mayor Desv.",
-        "Última Lectura",
-    ]
-    formato_2_decimales = {
-        "I1 (A)": "{:.2f}",
-        "I2 (A)": "{:.2f}",
-        "I3 (A)": "{:.2f}",
-        "I_prom (A)": "{:.2f}",
-        "Desv. Máx (A)": "{:.2f}",
-        "D_I (%)": "{:.2f}",
-        "Hace 30 días (%)": "{:.2f}",
-    }
-
-    st.dataframe(
-        df_vista[cols_tabla + ["_color"]]
-        .style
-        .format(formato_2_decimales, na_rep="N/A")
-        .apply(_pintar_rango, axis=1)
-        .set_properties(**{"text-align": "center"}),
-        column_config={"_color": None},
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    # --- DETALLE E HISTÓRICO INDIVIDUAL POR POZO (BAJO DEMANDA) ---
-    st.divider()
-    st.markdown("#### 🔍 Análisis Individual e Histórico (30 Días) por Pozo")
-
-    lista_pozos_sel = df_energ["Pozo"].tolist()
-    pozo_elegido = st.selectbox("Selecciona un pozo para ver su comportamiento detallado", options=lista_pozos_sel)
-
-    if pozo_elegido and pozo_elegido in meta_pozos:
-        datos_p = meta_pozos[pozo_elegido]
-        info_p = datos_p["actual"]
-        df_hist_p = _cargar_serie_pozo_30d(datos_p["t1"], datos_p["t2"], datos_p["t3"])
-
-        d1, d2, d3, d4, d5 = st.columns(5)
-        d1.metric("Desbalance Actual", f"{info_p['D_I (%)']:.2f}%")
-        d2.metric(
-            "Hace 30 Días",
-            f"{info_p['D_I 30d (%)']:.2f}%" if info_p["D_I 30d (%)"] is not None else "N/A",
-        )
-        d3.metric("Tendencia", info_p["Tendencia"])
-        d4.metric("Corriente Promedio", f"{info_p['I_prom (A)']:.2f} A")
-        d5.metric("Desviación Máx", f"{info_p['Desv. Máx (A)']:.2f} A")
-
-        st.caption(
-            f"**Fases actuales:** L1 = `{info_p['I1 (A)']:.2f} A` | L2 = `{info_p['I2 (A)']:.2f} A` | "
-            f"L3 = `{info_p['I3 (A)']:.2f} A` — **Mayor desv.:** {info_p['Fase Mayor Desv.']} — "
-            f"**Tags:** `{info_p['Tags']}` ({info_p['Última Lectura']})"
+        st.dataframe(
+            df_vista[cols_tabla + ["_color"]]
+            .style
+            .format(formato_2_decimales, na_rep="N/A")
+            .apply(_pintar_rango, axis=1)
+            .set_properties(**{"text-align": "center"}),
+            column_config={"_color": None},
+            use_container_width=True,
+            hide_index=True,
         )
 
-        if not df_hist_p.empty:
-            fig_det = make_subplots(
-                rows=2,
-                cols=1,
-                shared_xaxes=True,
-                vertical_spacing=0.12,
-                subplot_titles=(
-                    f"Comportamiento de Corrientes por Fase (L1, L2, L3) — {pozo_elegido}",
-                    f"Evolución del Desbalance D_I (%) en los Últimos 30 Días — {pozo_elegido}",
-                ),
-                row_heights=[0.55, 0.45],
+        # --- DETALLE E HISTÓRICO INDIVIDUAL POR POZO (BAJO DEMANDA) ---
+        st.divider()
+        st.markdown("#### 🔍 Análisis Individual e Histórico (30 Días) por Pozo")
+
+        lista_pozos_sel = df_energ["Pozo"].tolist()
+        pozo_elegido = st.selectbox("Selecciona un pozo para ver su comportamiento detallado", options=lista_pozos_sel)
+
+        if pozo_elegido and pozo_elegido in meta_pozos:
+            datos_p = meta_pozos[pozo_elegido]
+            info_p = datos_p["actual"]
+            df_hist_p = _cargar_serie_pozo_30d(datos_p["t1"], datos_p["t2"], datos_p["t3"])
+
+            d1, d2, d3, d4, d5 = st.columns(5)
+            d1.metric("Desbalance Actual", f"{info_p['D_I (%)']:.2f}%")
+            d2.metric(
+                "Hace 30 Días",
+                f"{info_p['D_I 30d (%)']:.2f}%" if info_p["D_I 30d (%)"] is not None else "N/A",
+            )
+            d3.metric("Tendencia", info_p["Tendencia"])
+            d4.metric("Corriente Promedio", f"{info_p['I_prom (A)']:.2f} A")
+            d5.metric("Desviación Máx", f"{info_p['Desv. Máx (A)']:.2f} A")
+
+            st.caption(
+                f"**Fases actuales:** L1 = `{info_p['I1 (A)']:.2f} A` | L2 = `{info_p['I2 (A)']:.2f} A` | "
+                f"L3 = `{info_p['I3 (A)']:.2f} A` — **Mayor desv.:** {info_p['Fase Mayor Desv.']} — "
+                f"**Tags:** `{info_p['Tags']}` ({info_p['Última Lectura']})"
             )
 
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["L1 (A)"],
-                    mode="lines",
-                    name="L1 (A)",
-                    line=dict(color="#00E5FF", width=2),
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L1: <b>%{y:.2f} A</b><extra></extra>",
-                ),
-                row=1,
-                col=1,
-            )
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["L2 (A)"],
-                    mode="lines",
-                    name="L2 (A)",
-                    line=dict(color="#FFD700", width=2),
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L2: <b>%{y:.2f} A</b><extra></extra>",
-                ),
-                row=1,
-                col=1,
-            )
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["L3 (A)"],
-                    mode="lines",
-                    name="L3 (A)",
-                    line=dict(color="#FF8C00", width=2),
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L3: <b>%{y:.2f} A</b><extra></extra>",
-                ),
-                row=1,
-                col=1,
-            )
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["D_I (%)"],
-                    mode="lines",
-                    name="D_I (%)",
-                    line=dict(color="#FF4C4C", width=2.5),
-                    fill="tozeroy",
-                    fillcolor="rgba(255, 76, 76, 0.15)",
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>Desbalance D_I: <b>%{y:.2f}%</b><extra></extra>",
-                ),
-                row=2,
-                col=1,
-            )
+            if not df_hist_p.empty:
+                fig_det = make_subplots(
+                    rows=2,
+                    cols=1,
+                    shared_xaxes=True,
+                    vertical_spacing=0.12,
+                    subplot_titles=(
+                        f"Comportamiento de Corrientes por Fase (L1, L2, L3) — {pozo_elegido}",
+                        f"Evolución del Desbalance D_I (%) en los Últimos 30 Días — {pozo_elegido}",
+                    ),
+                    row_heights=[0.55, 0.45],
+                )
 
-            fig_det.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", row=2, col=1)
-            fig_det.add_hline(y=5.0, line_dash="dash", line_color="#FF8C00", row=2, col=1)
-            fig_det.add_hline(y=10.0, line_dash="solid", line_color="#FF0000", row=2, col=1)
+                fig_det.add_trace(
+                    go.Scatter(
+                        x=df_hist_p["fecha"],
+                        y=df_hist_p["L1 (A)"],
+                        mode="lines",
+                        name="L1 (A)",
+                        line=dict(color="#00E5FF", width=2),
+                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L1: <b>%{y:.2f} A</b><extra></extra>",
+                    ),
+                    row=1,
+                    col=1,
+                )
+                fig_det.add_trace(
+                    go.Scatter(
+                        x=df_hist_p["fecha"],
+                        y=df_hist_p["L2 (A)"],
+                        mode="lines",
+                        name="L2 (A)",
+                        line=dict(color="#FFD700", width=2),
+                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L2: <b>%{y:.2f} A</b><extra></extra>",
+                    ),
+                    row=1,
+                    col=1,
+                )
+                fig_det.add_trace(
+                    go.Scatter(
+                        x=df_hist_p["fecha"],
+                        y=df_hist_p["L3 (A)"],
+                        mode="lines",
+                        name="L3 (A)",
+                        line=dict(color="#FF8C00", width=2),
+                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L3: <b>%{y:.2f} A</b><extra></extra>",
+                    ),
+                    row=1,
+                    col=1,
+                )
+                fig_det.add_trace(
+                    go.Scatter(
+                        x=df_hist_p["fecha"],
+                        y=df_hist_p["D_I (%)"],
+                        mode="lines",
+                        name="D_I (%)",
+                        line=dict(color="#FF4C4C", width=2.5),
+                        fill="tozeroy",
+                        fillcolor="rgba(255, 76, 76, 0.15)",
+                        hovertemplate="%{x|%d/%m/%Y %H:%M}<br>Desbalance D_I: <b>%{y:.2f}%</b><extra></extra>",
+                    ),
+                    row=2,
+                    col=1,
+                )
 
-            fig_det.update_layout(
-                template="plotly_dark",
-                paper_bgcolor="#000000",
-                plot_bgcolor="#081421",
-                height=540,
-                hovermode="x unified",
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-            )
-            fig_det.update_yaxes(title_text="Corriente (A)", row=1, col=1)
-            fig_det.update_yaxes(title_text="Desbalance (%)", row=2, col=1)
-            fig_det.update_xaxes(title_text="Fecha / Hora", row=2, col=1)
+                fig_det.add_hline(y=3.0, line_dash="dot", line_color="#00FF00", row=2, col=1)
+                fig_det.add_hline(y=5.0, line_dash="dash", line_color="#FF8C00", row=2, col=1)
+                fig_det.add_hline(y=10.0, line_dash="solid", line_color="#FF0000", row=2, col=1)
 
-            st.plotly_chart(fig_det, use_container_width=True)
+                fig_det.update_layout(
+                    template="plotly_dark",
+                    paper_bgcolor="#000000",
+                    plot_bgcolor="#081421",
+                    height=540,
+                    hovermode="x unified",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                )
+                fig_det.update_yaxes(title_text="Corriente (A)", row=1, col=1)
+                fig_det.update_yaxes(title_text="Desbalance (%)", row=2, col=1)
+                fig_det.update_xaxes(title_text="Fecha / Hora", row=2, col=1)
 
-            st.dataframe(
-                df_hist_p.sort_values("fecha", ascending=False)
-                .style
-                .format({
-                    "L1 (A)": "{:.2f}",
-                    "L2 (A)": "{:.2f}",
-                    "L3 (A)": "{:.2f}",
-                    "I_prom (A)": "{:.2f}",
-                    "D_I (%)": "{:.2f}",
-                    "fecha": lambda t: t.strftime("%d/%m/%Y %H:%M") if pd.notnull(t) else "N/A",
-                })
-                .set_properties(**{"text-align": "center"}),
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.info(f"No se encontraron registros históricos en `vfitagnumhistory` para los tags de `{pozo_elegido}`.")
+                st.plotly_chart(fig_det, use_container_width=True)
+
+                st.dataframe(
+                    df_hist_p.sort_values("fecha", ascending=False)
+                    .style
+                    .format({
+                        "L1 (A)": "{:.2f}",
+                        "L2 (A)": "{:.2f}",
+                        "L3 (A)": "{:.2f}",
+                        "I_prom (A)": "{:.2f}",
+                        "D_I (%)": "{:.2f}",
+                        "fecha": lambda t: t.strftime("%d/%m/%Y %H:%M") if pd.notnull(t) else "N/A",
+                    })
+                    .set_properties(**{"text-align": "center"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info(f"No se encontraron registros históricos en `vfitagnumhistory` para los tags de `{pozo_elegido}`.")
+
 
 
 
