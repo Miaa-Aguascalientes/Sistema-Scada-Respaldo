@@ -6151,6 +6151,7 @@ elif tab_activa == "tanques":
 
 from datetime import datetime, timedelta
 import io
+import unicodedata
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -6491,13 +6492,17 @@ def _construir_secciones_informe(pozo_nombre: str, info_p: dict, bajones_info: d
     }
 
 
+def _limpiar_ascii_pdf(texto: str) -> str:
+    txt = unicodedata.normalize("NFKD", str(texto or ""))
+    txt = txt.encode("ascii", "ignore").decode("ascii")
+    return txt.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
 def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, sec: dict, bajones_info: dict) -> bytes:
     fecha_emision = datetime.now().strftime("%d/%m/%Y %H:%M")
-    v1_str = f"{int(round(float(info_p['V_L1 (V)'])))} V" if info_p["D_V (%)"] is not None else "N/A"
-    v2_str = f"{int(round(float(info_p['V_L2 (V)'])))} V" if info_p["D_V (%)"] is not None else "N/A"
-    v3_str = f"{int(round(float(info_p['V_L3 (V)'])))} V" if info_p["D_V (%)"] is not None else "N/A"
 
     try:
+        from reportlab.graphics.shapes import Drawing, Rect, String
         from reportlab.lib import colors
         from reportlab.lib.pagesizes import letter
         from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -6507,20 +6512,21 @@ def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, sec: dict, ba
         doc = SimpleDocTemplate(
             buf,
             pagesize=letter,
-            topMargin=32,
-            bottomMargin=32,
+            topMargin=28,
+            bottomMargin=28,
             leftMargin=36,
             rightMargin=36,
         )
         styles = getSampleStyleSheet()
 
-        st_kicker = ParagraphStyle("Kicker", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#1D4ED8"), spaceAfter=2)
-        st_badge = ParagraphStyle("Badge", parent=styles["Normal"], fontSize=9, textColor=colors.HexColor("#B91C1C"), spaceAfter=4)
-        st_title = ParagraphStyle("TitlePozo", parent=styles["Heading1"], fontSize=18, textColor=colors.HexColor("#0F172A"), spaceAfter=2)
-        st_sub = ParagraphStyle("SubPozo", parent=styles["Normal"], fontSize=9, textColor=colors.HexColor("#475569"), spaceAfter=12)
-        st_h2 = ParagraphStyle("SecH2", parent=styles["Heading2"], fontSize=11, textColor=colors.HexColor("#0F172A"), spaceBefore=10, spaceAfter=4)
-        st_body = ParagraphStyle("BodyExec", parent=styles["Normal"], fontSize=9.5, leading=13.5, textColor=colors.HexColor("#1E293B"), spaceAfter=6)
-        st_foot = ParagraphStyle("FootExec", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#64748B"), spaceBefore=12)
+        st_kicker = ParagraphStyle("Kicker", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#1D4ED8"), spaceAfter=1)
+        st_badge = ParagraphStyle("Badge", parent=styles["Normal"], fontSize=9, fontName="Helvetica-Bold", textColor=colors.HexColor("#DC2626"), spaceAfter=3)
+        st_title = ParagraphStyle("TitlePozo", parent=styles["Heading1"], fontSize=18, fontName="Helvetica-Bold", textColor=colors.HexColor("#0F172A"), spaceAfter=2)
+        st_sub = ParagraphStyle("SubPozo", parent=styles["Normal"], fontSize=8.5, textColor=colors.HexColor("#475569"), spaceAfter=10)
+        st_h2 = ParagraphStyle("SecH2", parent=styles["Heading2"], fontSize=10.5, fontName="Helvetica-Bold", textColor=colors.HexColor("#0F172A"), spaceBefore=10, spaceAfter=5)
+        st_prio = ParagraphStyle("PrioTitle", parent=styles["Normal"], fontSize=8.5, fontName="Helvetica-Bold", textColor=colors.HexColor("#DC2626"), spaceAfter=4)
+        st_body = ParagraphStyle("BodyExec", parent=styles["Normal"], fontSize=9, leading=13, textColor=colors.HexColor("#1E293B"), spaceAfter=5)
+        st_foot = ParagraphStyle("FootExec", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#64748B"), spaceBefore=10)
 
         story = [
             Paragraph("MONITOREO ELECTROMECÁNICO", st_kicker),
@@ -6532,65 +6538,79 @@ def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, sec: dict, ba
 
         t_resumen = Table(
             [
-                ["Desbalance de corriente", "Desbalance de voltaje", "Corriente promedio", "Voltaje promedio"],
-                [sec["di_str"], sec["dv_str"], sec["iprom_str"], sec["vprom_str"]],
+                [sec["di_str"], sec["dv_str"]],
+                ["Desbalance de corriente", "Desbalance de voltaje"],
+                [sec["iprom_str"], sec["vprom_str"]],
+                ["Corriente promedio", "Voltaje promedio"],
             ],
-            colWidths=[135, 135, 135, 135],
+            colWidths=[270, 270],
         )
         t_resumen.setStyle(
             TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F172A")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, 0), 8.5),
-                ("FONTNAME", (0, 1), (-1, 1), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 1), (-1, 1), 11),
-                ("TEXTCOLOR", (0, 1), (0, 1), colors.HexColor("#DC2626")),
-                ("TEXTCOLOR", (1, 1), (-1, 1), colors.HexColor("#0F172A")),
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-                ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F8FAFC")),
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("PADDING", (0, 0), (-1, -1), 6),
+                ("FONTNAME", (0, 0), (0, 0), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (0, 0), 16),
+                ("TEXTCOLOR", (0, 0), (0, 0), colors.HexColor("#DC2626")),
+                ("FONTNAME", (1, 0), (1, 0), "Helvetica-Bold"),
+                ("FONTSIZE", (1, 0), (1, 0), 16),
+                ("TEXTCOLOR", (1, 0), (1, 0), colors.HexColor("#16A34A")),
+                ("FONTSIZE", (0, 1), (1, 1), 8.5),
+                ("TEXTCOLOR", (0, 1), (1, 1), colors.HexColor("#475569")),
+                ("BOTTOMPADDING", (0, 1), (1, 1), 8),
+                ("FONTNAME", (0, 2), (1, 2), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 2), (1, 2), 15),
+                ("TEXTCOLOR", (0, 2), (1, 2), colors.HexColor("#0F172A")),
+                ("FONTSIZE", (0, 3), (1, 3), 8.5),
+                ("TEXTCOLOR", (0, 3), (1, 3), colors.HexColor("#475569")),
+                ("LINEBELOW", (0, 3), (1, 3), 0.75, colors.HexColor("#CBD5E1")),
+                ("BOTTOMPADDING", (0, 3), (1, 3), 8),
+                ("ALIGN", (0, 0), (1, 3), "LEFT"),
             ])
         )
         story.append(t_resumen)
 
         story.append(Paragraph("2. PRINCIPAL HALLAZGO", st_h2))
-        t_amps = Table(
-            [
-                ["Fase", "Corriente (Amperes)", "Voltaje de referencia"],
-                ["L1", f"{sec['l1_val']:.2f} A", v1_str],
-                ["L2", f"{sec['l2_val']:.2f} A", v2_str],
-                ["L3", f"{sec['l3_val']:.2f} A", v3_str],
-            ],
-            colWidths=[120, 210, 210],
-        )
-        t_amps.setStyle(
+        t_hdr_i = Table([["Distribución de corriente", "Amperes"]], colWidths=[270, 270])
+        t_hdr_i.setStyle(
             TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E293B")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, -1), 9),
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("PADDING", (0, 0), (-1, -1), 5),
+                ("FONTNAME", (0, 0), (0, 0), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (1, 0), 8.5),
+                ("TEXTCOLOR", (0, 0), (1, 0), colors.HexColor("#475569")),
+                ("ALIGN", (0, 0), (0, 0), "LEFT"),
+                ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+                ("BOTTOMPADDING", (0, 0), (1, 0), 4),
             ])
         )
-        story.append(t_amps)
-        story.append(Spacer(1, 6))
+        story.append(t_hdr_i)
+
+        max_bar = max(sec["l1_val"], sec["l2_val"], sec["l3_val"], 1.0)
+        for fase_lbl, val_a in (("L1", sec["l1_val"]), ("L2", sec["l2_val"]), ("L3", sec["l3_val"])):
+            es_crit = sec["fase_max_i"] == fase_lbl
+            bar_color = colors.HexColor("#DC2626") if es_crit else colors.HexColor("#16A34A")
+            pct = max(0.02, min(1.0, float(val_a) / max_bar))
+            d = Drawing(540, 22)
+            d.add(String(0, 12, fase_lbl, fontName="Helvetica-Bold", fontSize=9, fillColor=colors.HexColor("#0F172A")))
+            d.add(String(540, 12, f"{val_a:.2f} A", fontName="Helvetica-Bold", fontSize=9, fillColor=colors.HexColor("#0F172A"), textAnchor="end"))
+            d.add(Rect(0, 2, 540, 6, fillColor=colors.HexColor("#E2E8F0"), strokeColor=None, rx=3, ry=3))
+            d.add(Rect(0, 2, 540 * pct, 6, fillColor=bar_color, strokeColor=None, rx=3, ry=3))
+            story.append(d)
+
+        story.append(Spacer(1, 4))
         story.append(Paragraph(f"<b>Diagnóstico:</b> {sec['hallazgo_diag']}", st_body))
 
         story.append(Paragraph("3. CALIDAD DEL SUMINISTRO ELÉCTRICO", st_h2))
-        story.append(Paragraph(f"<b>Eventos de caída de tensión: {sec['n_baj']}</b>", st_body))
+        story.append(Paragraph("<b>Eventos de caída de tensión</b>", st_body))
+        story.append(
+            Paragraph(
+                f"<font size='15' color='#0F172A'><b>{sec['n_baj']}</b></font>",
+                st_body,
+            )
+        )
         story.append(Paragraph(sec["calidad_txt"], st_body))
         for ev_txt in bajones_info.get("fechas_resumen") or []:
-            story.append(Paragraph(f"• {ev_txt}", st_body))
+            story.append(Paragraph(f"- {ev_txt}", st_body))
 
         story.append(Paragraph("4. DICTAMEN Y ACCIONES RECOMENDADAS", st_h2))
-        story.append(Paragraph("<b>PRIORIDAD ALTA DE INSPECCIÓN</b>", st_body))
+        story.append(Paragraph("PRIORIDAD ALTA DE INSPECCIÓN", st_prio))
         for idx_acc, acc_txt in enumerate(sec["acciones"], start=1):
             story.append(Paragraph(f"{idx_acc}. {acc_txt}", st_body))
 
@@ -6601,23 +6621,46 @@ def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, sec: dict, ba
         doc.build(story)
         return buf.getvalue()
     except Exception:
-        texto_plano = (
-            f"MONITOREO ELECTROMECANICO - {sec['condicion_badge']}\n"
-            f"POZO {pozo_nombre} ({sec['periodo_txt']})\n"
-            f"1. RESUMEN: D_I={sec['di_str']} | D_V={sec['dv_str']} | I_prom={sec['iprom_str']} | V_prom={sec['vprom_str']}\n"
-            f"2. CORRIENTES: L1={sec['l1_val']:.2f} A | L2={sec['l2_val']:.2f} A | L3={sec['l3_val']:.2f} A\n"
-            f"   Diagnostico: {sec['hallazgo_diag']}\n"
-            f"3. CALIDAD SUMINISTRO: Eventos={sec['n_baj']} - {sec['calidad_txt']}\n"
-            f"4. DICTAMEN: " + " | ".join(f"{i}. {a}" for i, a in enumerate(sec["acciones"], 1)) + "\n"
-            f"5. CONCLUSION: {sec['conclusion_txt']}\n"
-            f"{sec['fuente_txt']}"
-        )
-        lineas_limpias = []
-        for linea in texto_plano.splitlines():
-            for pos in range(0, max(1, len(linea)), 85):
-                seg = linea[pos : pos + 85].replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-                lineas_limpias.append(f"({seg}) Tj T*")
-        stream_content = "BT /F1 9 Tf 36 750 Td 13 TL\n" + "\n".join(lineas_limpias) + "\nET"
+        lineas_raw = [
+            f"MONITOREO ELECTROMECANICO - {_limpiar_ascii_pdf(sec['condicion_badge'])}",
+            f"POZO {_limpiar_ascii_pdf(pozo_nombre)}",
+            _limpiar_ascii_pdf(sec["periodo_txt"]),
+            "",
+            "1. RESUMEN DEL ESTADO OPERATIVO",
+            f"Desbalance de corriente: {_limpiar_ascii_pdf(sec['di_str'])} | Desbalance de voltaje: {_limpiar_ascii_pdf(sec['dv_str'])}",
+            f"Corriente promedio: {_limpiar_ascii_pdf(sec['iprom_str'])} | Voltaje promedio: {_limpiar_ascii_pdf(sec['vprom_str'])}",
+            "",
+            "2. PRINCIPAL HALLAZGO",
+            f"L1: {sec['l1_val']:.2f} A | L2: {sec['l2_val']:.2f} A | L3: {sec['l3_val']:.2f} A",
+            f"Diagnostico: {_limpiar_ascii_pdf(sec['hallazgo_diag'])}",
+            "",
+            "3. CALIDAD DEL SUMINISTRO ELECTRICO",
+            f"Eventos de caida de tension: {sec['n_baj']}",
+            _limpiar_ascii_pdf(sec["calidad_txt"]),
+            "",
+            "4. DICTAMEN Y ACCIONES RECOMENDADAS",
+            "PRIORIDAD ALTA DE INSPECCION",
+        ] + [f"{i}. {_limpiar_ascii_pdf(a)}" for i, a in enumerate(sec["acciones"], 1)] + [
+            "",
+            "5. CONCLUSION EJECUTIVA",
+            _limpiar_ascii_pdf(sec["conclusion_txt"]),
+            "",
+            _limpiar_ascii_pdf(sec["fuente_txt"]),
+        ]
+
+        ops = []
+        y_pos = 755
+        for ln in lineas_raw:
+            for pos in range(0, max(1, len(ln)), 82):
+                seg = ln[pos : pos + 82]
+                ops.append(f"BT /F1 9 Tf 36 {y_pos} Td ({seg}) Tj ET")
+                y_pos -= 13
+                if y_pos < 40:
+                    break
+            if y_pos < 40:
+                break
+
+        stream_content = "\n".join(ops)
         return (
             "%PDF-1.4\n"
             "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
@@ -6627,7 +6670,7 @@ def _generar_pdf_informe_ejecutivo(pozo_nombre: str, info_p: dict, sec: dict, ba
             "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
             "xref\n0 6\n0000000000 65535 f \n"
             "trailer << /Size 6 /Root 1 0 R >>\nstartxref\n0\n%%EOF"
-        ).encode("latin-1", errors="replace")
+        ).encode("ascii", errors="ignore")
 
 
 def _obtener_engine_scada():
