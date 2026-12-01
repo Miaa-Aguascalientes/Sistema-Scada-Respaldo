@@ -6153,44 +6153,44 @@ import pandas as pd
 import plotly.express as px
 
 
-def _obtener_diccionario_pozos_normalizado():
-    """Obtiene Diccionario_de_pozos (dict o DataFrame) y lo normaliza a {clave_pozo: dict_info}."""
-    fuente = None
+def _obtener_fuente_pozos():
     for nombre in ("Diccionario_de_pozos", "diccionario_de_pozos"):
         if nombre in globals() and globals()[nombre] is not None:
             fuente = globals()[nombre]
-            break
+            if isinstance(fuente, dict) and fuente:
+                return fuente
+            if isinstance(fuente, pd.DataFrame) and not fuente.empty:
+                return {
+                    str(row.get("Pozos") or row.get("bomba") or row.get("nombre") or idx): row.to_dict()
+                    for idx, row in fuente.iterrows()
+                }
         if "st" in globals() and hasattr(st, "session_state") and nombre in st.session_state:
             fuente = st.session_state[nombre]
-            break
+            if isinstance(fuente, dict) and fuente:
+                return fuente
 
-    if fuente is None:
-        return {}
-
-    if isinstance(fuente, dict):
-        return fuente
-
-    if isinstance(fuente, pd.DataFrame) and not fuente.empty:
-        salida = {}
-        for idx, row in fuente.iterrows():
-            clave = row.get("Pozos") or row.get("bomba") or row.get("nombre") or str(idx)
-            salida[str(clave)] = row.to_dict()
-        return salida
+    # Respaldo con df_dic si existe en el script
+    df_respaldo = globals().get("df_dic")
+    if isinstance(df_respaldo, pd.DataFrame) and not df_respaldo.empty:
+        return {
+            str(row.get("Pozos") or row.get("bomba") or row.get("nombre") or idx): row.to_dict()
+            for idx, row in df_respaldo.iterrows()
+        }
 
     return {}
 
 
-def _extraer_valor_y_fecha(lectura_scada):
-    """Desempaqueta (valor, fecha_str) devuelto por cargar_datos_scada."""
-    if not isinstance(lectura_scada, (tuple, list)) or len(lectura_scada) == 0:
-        return 0.0, "N/A"
-    raw_val = lectura_scada[0]
-    fecha_str = str(lectura_scada[1]) if len(lectura_scada) > 1 and lectura_scada[1] is not None else "N/A"
+def _desempaquetar_scada(lectura):
+    if not isinstance(lectura, (tuple, list)) or len(lectura) == 0:
+        return 0.0, "N/A", False
+    raw_val = lectura[0]
+    fecha_str = str(lectura[1]) if len(lectura) > 1 and lectura[1] is not None else "N/A"
+    if raw_val is None or (isinstance(raw_val, float) and pd.isna(raw_val)):
+        return 0.0, fecha_str, False
     try:
-        val = float(raw_val) if raw_val is not None else 0.0
+        return float(raw_val), fecha_str, True
     except (TypeError, ValueError):
-        val = 0.0
-    return val, fecha_str
+        return 0.0, fecha_str, False
 
 
 def _clasificar_separacion_corriente(sep_pct: float):
@@ -6204,10 +6204,14 @@ def _clasificar_separacion_corriente(sep_pct: float):
         return "> 25% (Verde)", "#00FF00"
 
 
-def construir_analisis_corrientes_pozos() -> pd.DataFrame:
-    dic_pozos = _obtener_diccionario_pozos_normalizado()
+def construir_analisis_corrientes_pozos():
+    dic_pozos = _obtener_fuente_pozos()
     if not dic_pozos:
-        return pd.DataFrame()
+        return pd.DataFrame(), "No se encontró `Diccionario_de_pozos` ni `df_dic` con datos en este punto del script."
+
+    fn_scada = globals().get("cargar_datos_scada")
+    if not callable(fn_scada):
+        return pd.DataFrame(), "No se encontró la función `cargar_datos_scada` en este punto del script."
 
     tags_a_consultar = []
     for _, info in dic_pozos.items():
@@ -6215,19 +6219,22 @@ def construir_analisis_corrientes_pozos() -> pd.DataFrame:
             continue
         for col in ("amperaje_L1", "amperaje_L2", "amperaje_L3"):
             tag = info.get(col)
-            if tag is not None and str(tag).strip() != "":
+            if tag is not None and pd.notna(tag) and str(tag).strip() != "":
                 tags_a_consultar.append(str(tag).strip())
 
     tags_unicos = list(dict.fromkeys(tags_a_consultar))
     if not tags_unicos:
-        return pd.DataFrame()
+        return pd.DataFrame(), "No hay nombres de tags en `amperaje_L1`, `amperaje_L2` y `amperaje_L3`."
 
     mapa_scada = {}
     for i in range(0, len(tags_unicos), 100):
         lote = tags_unicos[i:i + 100]
-        res_lote = cargar_datos_scada(lote)
+        res_lote = fn_scada(lote)
         if isinstance(res_lote, dict):
             mapa_scada.update(res_lote)
+
+    if not mapa_scada:
+        return pd.DataFrame(), f"`cargar_datos_scada` no devolvió registros para {len(tags_unicos)} tags consultados."
 
     registros = []
     for pozo_key, info in dic_pozos.items():
@@ -6238,11 +6245,14 @@ def construir_analisis_corrientes_pozos() -> pd.DataFrame:
         tag_l2 = str(info.get("amperaje_L2") or "").strip()
         tag_l3 = str(info.get("amperaje_L3") or "").strip()
 
-        a1, f1 = _extraer_valor_y_fecha(mapa_scada.get(tag_l1))
-        a2, f2 = _extraer_valor_y_fecha(mapa_scada.get(tag_l2))
-        a3, f3 = _extraer_valor_y_fecha(mapa_scada.get(tag_l3))
+        if not any((tag_l1, tag_l2, tag_l3)):
+            continue
 
-        if a1 <= 0 and a2 <= 0 and a3 <= 0:
+        a1, f1, ok1 = _desempaquetar_scada(mapa_scada.get(tag_l1))
+        a2, f2, ok2 = _desempaquetar_scada(mapa_scada.get(tag_l2))
+        a3, f3, ok3 = _desempaquetar_scada(mapa_scada.get(tag_l3))
+
+        if not (ok1 or ok2 or ok3):
             continue
 
         promedio = (a1 + a2 + a3) / 3.0
@@ -6267,19 +6277,19 @@ def construir_analisis_corrientes_pozos() -> pd.DataFrame:
     df_out = pd.DataFrame(registros)
     if not df_out.empty:
         df_out = df_out.sort_values(by="Separación (%)", ascending=False).reset_index(drop=True)
-    return df_out
+    return df_out, ""
 
 
 # --- PESTAÑA 4: ANÁLISIS ENERGÉTICO DE CORRIENTES DE POZOS ---
 st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos (L1 / L2 / L3)")
 
-df_energ = construir_analisis_corrientes_pozos()
+df_energ, motivo_vacio = construir_analisis_corrientes_pozos()
 
 if df_energ.empty:
-    st.warning("No se encontraron datos de `amperaje_L1`, `amperaje_L2` y `amperaje_L3` en `Diccionario_de_pozos` / `cargar_datos_scada`.")
+    st.warning(motivo_vacio or "No se encontraron datos de `amperaje_L1`, `amperaje_L2` y `amperaje_L3`.")
 else:
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Pozos con Corriente", len(df_energ))
+    k1.metric("Pozos Analizados", len(df_energ))
     k2.metric("Rojo (≤ 5%)", int((df_energ["Separación (%)"] <= 5.0).sum()))
     k3.metric("Amarillo (5%–15%)", int(((df_energ["Separación (%)"] > 5.0) & (df_energ["Separación (%)"] <= 15.0)).sum()))
     k4.metric("Naranja (15%–25%)", int(((df_energ["Separación (%)"] > 15.0) & (df_energ["Separación (%)"] <= 25.0)).sum()))
