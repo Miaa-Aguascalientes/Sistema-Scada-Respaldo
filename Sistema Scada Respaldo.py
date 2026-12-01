@@ -6153,195 +6153,170 @@ import pandas as pd
 import plotly.express as px
 
 
-def _resolver_valor_numerico(valor, fuente_valores=None):
-    """Convierte un valor directo o resuelve un nombre de tag (ej. PZ_002_TRC_CORR_L1) a float."""
-    if valor is None:
-        return None
+def _consultar_ultimos_valores_tags(tags_lista):
+    tags_limpios = [str(t).strip() for t in tags_lista if pd.notnull(t) and str(t).strip() != ""]
+    tags_unicos = list(dict.fromkeys(tags_limpios))
+    if not tags_unicos:
+        return {}
 
-    if isinstance(valor, (int, float)):
-        return float(valor)
-
-    if isinstance(valor, dict):
-        for k in ("valor", "val", "lectura", "actual", "value", "amperaje"):
-            if k in valor and isinstance(valor[k], (int, float)):
-                return float(valor[k])
-        return None
-
-    if isinstance(valor, str):
-        texto = valor.strip()
-        try:
-            return float(texto.replace(",", "."))
-        except ValueError:
-            pass
-
-        for origen in (fuente_valores, globals()):
-            if isinstance(origen, dict) and texto in origen:
-                objetivo = origen[texto]
-                if isinstance(objetivo, (int, float)):
-                    return float(objetivo)
-                if isinstance(objetivo, dict):
-                    for k in ("valor", "val", "lectura", "actual", "value", "amperaje"):
-                        if k in objetivo and isinstance(objetivo[k], (int, float)):
-                            return float(objetivo[k])
-
-    return None
+    mapa_valores = {}
+    for i in range(0, len(tags_unicos), 100):
+        lote = tags_unicos[i:i + 100]
+        tags_sql = "', '".join(lote)
+        query = f"""
+            SELECT r.NAME, h.VALUE, h.FECHA
+            FROM VfiTagNumHistory_Ultimo h
+            JOIN VfiTagRef r ON h.GATEID = r.GATEID
+            WHERE r.NAME IN ('{tags_sql}')
+              AND h.FECHA = (
+                  SELECT MAX(FECHA)
+                  FROM VfiTagNumHistory_Ultimo
+                  WHERE GATEID = h.GATEID
+              )
+        """
+        df_lote = obtener_datos(query, "scada")
+        if not df_lote.empty:
+            for _, r in df_lote.iterrows():
+                mapa_valores[str(r["NAME"])] = r["VALUE"]
+    return mapa_valores
 
 
-def _extraer_amperajes_l1_l2_l3(datos_pozo: dict, fuente_valores=None):
-    """Extrae las 3 corrientes desde amperaje_L1, amperaje_L2, amperaje_L3."""
-    if not isinstance(datos_pozo, dict):
-        return None, None, None, ("", "", "")
-
-    mapa_lower = {str(k).lower(): k for k in datos_pozo.keys()}
-    if "amperaje_l1" in mapa_lower and "amperaje_l2" in mapa_lower and "amperaje_l3" in mapa_lower:
-        raw1 = datos_pozo[mapa_lower["amperaje_l1"]]
-        raw2 = datos_pozo[mapa_lower["amperaje_l2"]]
-        raw3 = datos_pozo[mapa_lower["amperaje_l3"]]
-
-        v1 = _resolver_valor_numerico(raw1, fuente_valores)
-        v2 = _resolver_valor_numerico(raw2, fuente_valores)
-        v3 = _resolver_valor_numerico(raw3, fuente_valores)
-
-        tags = (
-            str(raw1) if isinstance(raw1, str) else "amperaje_L1",
-            str(raw2) if isinstance(raw2, str) else "amperaje_L2",
-            str(raw3) if isinstance(raw3, str) else "amperaje_L3",
-        )
-        return v1, v2, v3, tags
-
-    return None, None, None, ("", "", "")
-
-
-def _clasificar_separacion(separacion_pct: float):
-    if separacion_pct <= 5.0:
-        return "0% – 5% (Rojo)", "#ff4b4b"
-    elif separacion_pct <= 15.0:
-        return "5% – 15% (Amarillo)", "#ffd000"
-    elif separacion_pct <= 25.0:
-        return "15% – 25% (Naranja)", "#ff8c00"
+def _clasificar_separacion_corriente(sep_pct: float):
+    if sep_pct <= 5.0:
+        return "0% – 5% (Rojo)", "#FF0000"
+    elif sep_pct <= 15.0:
+        return "5% – 15% (Amarillo)", "#FFD700"
+    elif sep_pct <= 25.0:
+        return "15% – 25% (Naranja)", "#FF8C00"
     else:
-        return "> 25% (Verde)", "#00e676"
+        return "> 25% (Verde)", "#00FF00"
 
 
-def construir_dataframe_corrientes(diccionario_de_pozos: dict, fuente_valores=None) -> pd.DataFrame:
-    filas = []
-    if not isinstance(diccionario_de_pozos, dict):
+def construir_analisis_corrientes_pozos() -> pd.DataFrame:
+    df_base = obtener_datos(
+        "SELECT * FROM Diccionario_de_pozos WHERE bomba != 'Sin telemetria'",
+        "dic"
+    )
+    if df_base.empty:
         return pd.DataFrame()
 
-    for pozo_id, info in diccionario_de_pozos.items():
-        if not isinstance(info, dict):
+    cols_fases = [c for c in ["amperaje_L1", "amperaje_L2", "amperaje_L3"] if c in df_base.columns]
+    if len(cols_fases) < 3:
+        return pd.DataFrame()
+
+    tags_a_consultar = []
+    for _, row in df_base.iterrows():
+        for col in ["amperaje_L1", "amperaje_L2", "amperaje_L3"]:
+            val = row.get(col)
+            if pd.notnull(val) and str(val).strip() != "":
+                tags_a_consultar.append(str(val).strip())
+
+    mapa_lecturas = _consultar_ultimos_valores_tags(tags_a_consultar)
+
+    registros = []
+    for _, info in df_base.iterrows():
+        tag_l1 = str(info.get("amperaje_L1", "")).strip()
+        tag_l2 = str(info.get("amperaje_L2", "")).strip()
+        tag_l3 = str(info.get("amperaje_L3", "")).strip()
+
+        try:
+            a1 = float(mapa_lecturas.get(tag_l1, 0) or 0)
+        except (TypeError, ValueError):
+            a1 = 0.0
+        try:
+            a2 = float(mapa_lecturas.get(tag_l2, 0) or 0)
+        except (TypeError, ValueError):
+            a2 = 0.0
+        try:
+            a3 = float(mapa_lecturas.get(tag_l3, 0) or 0)
+        except (TypeError, ValueError):
+            a3 = 0.0
+
+        if a1 <= 0 and a2 <= 0 and a3 <= 0:
             continue
 
-        l1, l2, l3, tags = _extraer_amperajes_l1_l2_l3(info, fuente_valores)
-        if l1 is None or l2 is None or l3 is None:
-            continue
+        promedio = (a1 + a2 + a3) / 3.0
+        max_desb = max(abs(x - promedio) / promedio * 100.0 for x in (a1, a2, a3)) if promedio > 0 else 0.0
+        rango_txt, color_hex = _clasificar_separacion_corriente(max_desb)
 
-        corrientes = [l1, l2, l3]
-        promedio = sum(corrientes) / 3.0
-        delta_i = max(corrientes) - min(corrientes)
-        separacion_pct = (delta_i / promedio * 100.0) if promedio > 0 else 0.0
-        rango_label, color_hex = _clasificar_separacion(separacion_pct)
+        nombre_pozo = str(info.get("Pozos") or info.get("bomba") or "")
 
-        nombre_pozo = info.get("nombre") or info.get("pozo") or info.get("tag") or str(pozo_id)
-
-        filas.append({
+        registros.append({
             "Pozo": nombre_pozo,
-            "amperaje_L1 (A)": round(l1, 2),
-            "amperaje_L2 (A)": round(l2, 2),
-            "amperaje_L3 (A)": round(l3, 2),
+            "A1 (Act)": round(a1, 2),
+            "A2 (Act)": round(a2, 2),
+            "A3 (Act)": round(a3, 2),
             "Promedio (A)": round(promedio, 2),
-            "Máx - Mín (A)": round(delta_i, 2),
-            "Separación (%)": round(separacion_pct, 2),
-            "Estado": rango_label,
-            "Tags L1/L2/L3": " | ".join(t for t in tags if t),
+            "Separación (%)": round(max_desb, 2),
+            "Rango": rango_txt,
             "_color": color_hex,
         })
 
-    df = pd.DataFrame(filas)
-    if not df.empty:
-        df = df.sort_values(by="Separación (%)", ascending=False).reset_index(drop=True)
-    return df
+    df_out = pd.DataFrame(registros)
+    if not df_out.empty:
+        df_out = df_out.sort_values(by="Separación (%)", ascending=False).reset_index(drop=True)
+    return df_out
 
 
-# --- SECCIÓN DE PESTAÑA 4: ANÁLISIS ENERGÉTICO DE CORRIENTES DE POZOS ---
+# --- PESTAÑA 4: ANÁLISIS ENERGÉTICO DE CORRIENTES DE POZOS ---
 st.markdown("### ⚡ Análisis Energético de Corrientes en Pozos (L1 / L2 / L3)")
 
-df_corrientes = construir_dataframe_corrientes(Diccionario_de_pozos)
+df_energ = construir_analisis_corrientes_pozos()
 
-if df_corrientes.empty:
-    st.warning(
-        "No se encontraron valores numéricos para `amperaje_L1`, `amperaje_L2` y `amperaje_L3` en `Diccionario_de_pozos`."
-    )
+if df_energ.empty:
+    st.warning("No se encontraron lecturas activas de `amperaje_L1`, `amperaje_L2` y `amperaje_L3` en SCADA.")
 else:
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Pozos Analizados", len(df_corrientes))
-    c2.metric("Rojo (0%–5%)", int((df_corrientes["Separación (%)"] <= 5.0).sum()))
-    c3.metric("Amarillo (5%–15%)", int(((df_corrientes["Separación (%)"] > 5.0) & (df_corrientes["Separación (%)"] <= 15.0)).sum()))
-    c4.metric("Naranja (15%–25%)", int(((df_corrientes["Separación (%)"] > 15.0) & (df_corrientes["Separación (%)"] <= 25.0)).sum()))
-    c5.metric("Verde (> 25%)", int((df_corrientes["Separación (%)"] > 25.0).sum()))
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Pozos con Corriente", len(df_energ))
+    k2.metric("Rojo (≤ 5%)", int((df_energ["Separación (%)"] <= 5.0).sum()))
+    k3.metric("Amarillo (5%–15%)", int(((df_energ["Separación (%)"] > 5.0) & (df_energ["Separación (%)"] <= 15.0)).sum()))
+    k4.metric("Naranja (15%–25%)", int(((df_energ["Separación (%)"] > 15.0) & (df_energ["Separación (%)"] <= 25.0)).sum()))
+    k5.metric("Verde (> 25%)", int((df_energ["Separación (%)"] > 25.0).sum()))
 
-    filtro_rango = st.multiselect(
-        "Filtrar por rango de separación de corriente",
-        options=[
-            "0% – 5% (Rojo)",
-            "5% – 15% (Amarillo)",
-            "15% – 25% (Naranja)",
-            "> 25% (Verde)",
-        ],
-        default=[
-            "0% – 5% (Rojo)",
-            "5% – 15% (Amarillo)",
-            "15% – 25% (Naranja)",
-            "> 25% (Verde)",
-        ],
-    )
+    opciones_rango = [
+        "0% – 5% (Rojo)",
+        "5% – 15% (Amarillo)",
+        "15% – 25% (Naranja)",
+        "> 25% (Verde)",
+    ]
+    seleccion_rango = st.multiselect("Filtrar por separación de corriente", opciones_rango, default=opciones_rango)
+    df_vista = df_energ[df_energ["Rango"].isin(seleccion_rango)].copy()
 
-    df_filtrado = df_corrientes[df_corrientes["Estado"].isin(filtro_rango)].copy()
-
-    mapa_colores = {
-        "0% – 5% (Rojo)": "#ff4b4b",
-        "5% – 15% (Amarillo)": "#ffd000",
-        "15% – 25% (Naranja)": "#ff8c00",
-        "> 25% (Verde)": "#00e676",
+    mapa_colores_grafica = {
+        "0% – 5% (Rojo)": "#FF0000",
+        "5% – 15% (Amarillo)": "#FFD700",
+        "15% – 25% (Naranja)": "#FF8C00",
+        "> 25% (Verde)": "#00FF00",
     }
 
-    fig_barras = px.bar(
-        df_filtrado,
+    fig_corr = px.bar(
+        df_vista,
         x="Pozo",
         y="Separación (%)",
-        color="Estado",
-        color_discrete_map=mapa_colores,
-        hover_data=["amperaje_L1 (A)", "amperaje_L2 (A)", "amperaje_L3 (A)", "Promedio (A)", "Máx - Mín (A)", "Tags L1/L2/L3"],
-        title="Separación Porcentual de Corrientes (L1, L2, L3) por Pozo",
+        color="Rango",
+        color_discrete_map=mapa_colores_grafica,
+        hover_data=["A1 (Act)", "A2 (Act)", "A3 (Act)", "Promedio (A)"],
+        title="Separación Porcentual de Corrientes por Pozo",
     )
-    fig_barras.update_layout(
+    fig_corr.update_layout(
         template="plotly_dark",
         paper_bgcolor="#000000",
         plot_bgcolor="#081421",
         xaxis_title="Pozo",
         yaxis_title="Separación (%)",
-        legend_title="Rango / Color",
     )
-    st.plotly_chart(fig_barras, use_container_width=True)
+    st.plotly_chart(fig_corr, use_container_width=True)
 
-    def _estilo_fila_estado(row):
+    def _pintar_rango(row):
         bg = row["_color"]
-        return [f"background-color: {bg}; color: #000000; font-weight: 600;" if col == "Estado" else "" for col in row.index]
+        return [
+            f"background-color: {bg}; color: #000000; font-weight: bold;" if col == "Rango" else f"color: {bg};"
+            for col in row.index
+        ]
 
-    cols_mostrar = [
-        "Pozo",
-        "amperaje_L1 (A)",
-        "amperaje_L2 (A)",
-        "amperaje_L3 (A)",
-        "Promedio (A)",
-        "Máx - Mín (A)",
-        "Separación (%)",
-        "Estado",
-        "Tags L1/L2/L3",
-    ]
-
+    cols_tabla = ["Pozo", "A1 (Act)", "A2 (Act)", "A3 (Act)", "Promedio (A)", "Separación (%)", "Rango"]
     st.dataframe(
-        df_filtrado[cols_mostrar + ["_color"]].style.apply(_estilo_fila_estado, axis=1),
+        df_vista[cols_tabla + ["_color"]].style.apply(_pintar_rango, axis=1).set_properties(**{"text-align": "center"}),
         column_config={"_color": None},
         use_container_width=True,
         hide_index=True,
