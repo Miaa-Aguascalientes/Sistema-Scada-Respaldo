@@ -6155,10 +6155,13 @@ import hmac
 import io
 import math
 import re
+import textwrap
+import xml.etree.ElementTree as ET
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch, Polygon as MplPolygon, Rectangle
+from matplotlib.patches import Circle, Ellipse, FancyBboxPatch, PathPatch, Polygon as MplPolygon, Rectangle
+from matplotlib.path import Path as MplPath
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -6173,533 +6176,290 @@ URL_LOGO_MIAA_SVG = "https://raw.githubusercontent.com/Miaa-Aguascalientes/Logos
 
 
 @st.cache_data(ttl=86400)
-def _cargar_logo_miaa_png_bytes() -> bytes | None:
+def _descargar_svg_logo_miaa() -> str | None:
     try:
-        resp = requests.get(URL_LOGO_MIAA_SVG, timeout=8)
-        if resp.status_code != 200 or not resp.content:
-            return None
-        svg_bytes = resp.content
-
-        # 1) Intento con cairosvg
-        try:
-            import cairosvg
-            return cairosvg.svg2png(bytestring=svg_bytes, output_width=520)
-        except Exception:
-            pass
-
-        # 2) Intento con svglib + reportlab.graphics.renderPM
-        try:
-            from reportlab.graphics import renderPM
-            from svglib.svglib import svg2rlg
-            drawing = svg2rlg(io.BytesIO(svg_bytes))
-            if drawing is not None:
-                return renderPM.drawToString(drawing, fmt="PNG", dpi=220)
-        except Exception:
-            pass
+        resp = requests.get(URL_LOGO_MIAA_SVG, timeout=10)
+        if resp.status_code == 200 and resp.text and "<svg" in resp.text.lower():
+            return resp.text
     except Exception:
         pass
     return None
 
 
-@st.dialog("🔐 Acceso a Análisis Energético")
-def _modal_password_energetico():
-    st.write("Ingresa la contraseña para acceder a **Análisis Energético**:")
-    with st.form("form_modal_energetico", clear_on_submit=True):
-        clave = st.text_input("Contraseña", type="password", key="input_pwd_modal_energetico")
-        col_ok, col_cancel = st.columns(2)
-        with col_ok:
-            confirmar = st.form_submit_button("Entrar", use_container_width=True)
-        with col_cancel:
-            cancelar = st.form_submit_button("Cancelar", use_container_width=True)
+@st.cache_data(ttl=86400)
+def _cargar_logo_miaa_png_bytes() -> bytes | None:
+    svg_txt = _descargar_svg_logo_miaa()
+    if not svg_txt:
+        return None
+    svg_bytes = svg_txt.encode("utf-8")
 
-    if cancelar:
-        st.session_state.solicitar_clave_energetico = False
-        st.rerun()
-
-    if confirmar:
-        if hmac.compare_digest(str(clave or ""), CLAVE_ENERGETICO):
-            st.session_state.acceso_energetico_ok = True
-            st.session_state.solicitar_clave_energetico = False
-            st.rerun()
-        else:
-            st.error("Contraseña incorrecta.")
-
-
-def _desempaquetar_scada(lectura):
-    if not isinstance(lectura, (tuple, list)) or len(lectura) == 0:
-        return 0.0, "N/A", False
-    raw_val = lectura[0]
-    fecha_str = str(lectura[1]) if len(lectura) > 1 and lectura[1] is not None else "N/A"
-    if raw_val is None or (isinstance(raw_val, float) and pd.isna(raw_val)):
-        return 0.0, fecha_str, False
+    # 1) Intento con cairosvg si está instalado
     try:
-        return float(raw_val), fecha_str, True
-    except (TypeError, ValueError):
-        return 0.0, fecha_str, False
+        import cairosvg
+        out = cairosvg.svg2png(bytestring=svg_bytes, output_width=640)
+        if out:
+            return out
+    except Exception:
+        pass
+
+    # 2) Intento con svglib + renderPM si está instalado
+    try:
+        from reportlab.graphics import renderPM
+        from svglib.svglib import svg2rlg
+        drawing = svg2rlg(io.BytesIO(svg_bytes))
+        if drawing is not None:
+            out = renderPM.drawToString(drawing, fmt="PNG", dpi=220)
+            if out:
+                return out
+    except Exception:
+        pass
+
+    return None
 
 
-def _indexar_scada_normalizado(mapa_scada: dict) -> dict:
-    idx = {}
-    if not isinstance(mapa_scada, dict):
-        return idx
-    for k, v in mapa_scada.items():
-        if k is None:
+def _parsear_viewbox_y_dimensiones(root: ET.Element):
+    vb = root.attrib.get("viewBox") or root.attrib.get("viewbox")
+    if vb:
+        partes = [float(x) for x in re.split(r"[,\s]+", vb.strip()) if x]
+        if len(partes) == 4:
+            return partes[0], partes[1], partes[2], partes[3]
+
+    def _num_attr(attr_name, default_val):
+        raw = root.attrib.get(attr_name, "")
+        m = re.search(r"([0-9]+(?:\.[0-9]+)?)", str(raw))
+        return float(m.group(1)) if m else default_val
+
+    w = _num_attr("width", 300.0)
+    h = _num_attr("height", 120.0)
+    return 0.0, 0.0, max(w, 1.0), max(h, 1.0)
+
+
+def _tokenizar_path_d(d_str: str):
+    tokens = re.findall(r"[MmZzLlHhVvCcSsQqTtAa]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", d_str)
+    idx = 0
+    cmd = None
+    n = len(tokens)
+    while idx < n:
+        if re.match(r"^[A-Za-z]$", tokens[idx]):
+            cmd = tokens[idx]
+            idx += 1
+        elif cmd is None:
+            idx += 1
             continue
-        k_str = str(k).strip()
-        if not k_str:
+
+        if cmd in ("Z", "z"):
+            yield cmd, []
+            cmd = None
             continue
-        idx[k_str] = v
-        idx.setdefault(k_str.upper(), v)
-    return idx
+
+        nums = []
+        while idx < n and not re.match(r"^[A-Za-z]$", tokens[idx]):
+            nums.append(float(tokens[idx]))
+            idx += 1
+
+        if cmd in ("M", "m", "L", "l", "T", "t"):
+            step = 2
+        elif cmd in ("H", "h", "V", "v"):
+            step = 1
+        elif cmd in ("S", "s", "Q", "q"):
+            step = 4
+        elif cmd in ("C", "c"):
+            step = 6
+        elif cmd in ("A", "a"):
+            step = 7
+        else:
+            step = max(len(nums), 1)
+
+        if not nums:
+            yield cmd, []
+        else:
+            for k in range(0, len(nums), step):
+                chunk = nums[k : k + step]
+                if len(chunk) == step:
+                    yield cmd, chunk
+                    if cmd == "M":
+                        cmd = "L"
+                    elif cmd == "m":
+                        cmd = "l"
 
 
-def _buscar_lectura_scada(mapa_scada: dict, idx_norm: dict, tag: str):
-    if not tag:
-        return None
-    t = str(tag).strip()
-    if not t:
-        return None
-    if isinstance(mapa_scada, dict) and t in mapa_scada:
-        return mapa_scada[t]
-    return idx_norm.get(t) or idx_norm.get(t.upper())
+def _path_d_a_mpl_path(d_str: str):
+    verts = []
+    codes = []
+    cur_x = cur_y = 0.0
+    start_x = start_y = 0.0
+    last_ctrl_x = last_ctrl_y = None
+    last_cmd = None
 
+    def _add_move(x, y):
+        nonlocal cur_x, cur_y, start_x, start_y
+        cur_x = start_x = float(x)
+        cur_y = start_y = float(y)
+        verts.append((cur_x, cur_y))
+        codes.append(MplPath.MOVETO)
 
-def _calcular_desbalance_3fases(v1: float, v2: float, v3: float, decimales: int = 2):
-    prom = (v1 + v2 + v3) / 3.0
-    if prom <= 0:
-        return 0.0, 0.0, 0.0
-    max_desv_abs = max(abs(v1 - prom), abs(v2 - prom), abs(v3 - prom))
-    pct = (max_desv_abs / prom) * 100.0
-    if decimales == 0:
-        return int(round(float(prom))), int(round(float(max_desv_abs))), round(float(pct), 2)
-    return round(float(prom), decimales), round(float(max_desv_abs), decimales), round(float(pct), 2)
+    def _add_line(x, y):
+        nonlocal cur_x, cur_y
+        cur_x = float(x)
+        cur_y = float(y)
+        verts.append((cur_x, cur_y))
+        codes.append(MplPath.LINETO)
 
+    def _add_cubic(x1, y1, x2, y2, x, y):
+        nonlocal cur_x, cur_y, last_ctrl_x, last_ctrl_y
+        verts.extend([(float(x1), float(y1)), (float(x2), float(y2)), (float(x), float(y))])
+        codes.extend([MplPath.CURVE4, MplPath.CURVE4, MplPath.CURVE4])
+        last_ctrl_x, last_ctrl_y = float(x2), float(y2)
+        cur_x, cur_y = float(x), float(y)
 
-def _clasificar_desbalance_corriente(di_pct: float):
-    if di_pct <= 3.0:
-        return "0–3 % (Normal)", "Normal", "#00FF00"
-    elif di_pct <= 5.0:
-        return "3–5 % (Atención)", "Atención", "#FFD700"
-    elif di_pct <= 10.0:
-        return "5–10 % (Anomalía)", "Anomalía", "#FF8C00"
-    else:
-        return "> 10 % (Crítico)", "Crítico", "#FF0000"
+    def _add_quad(x1, y1, x, y):
+        nonlocal cur_x, cur_y, last_ctrl_x, last_ctrl_y
+        verts.extend([(float(x1), float(y1)), (float(x), float(y))])
+        codes.extend([MplPath.CURVE3, MplPath.CURVE3])
+        last_ctrl_x, last_ctrl_y = float(x1), float(y1)
+        cur_x, cur_y = float(x), float(y)
 
-
-def _clasificar_desbalance_voltaje(dv_pct: float):
-    if dv_pct <= 1.0:
-        return "Normal (<= 1%)", "Normal", "#00FF00"
-    elif dv_pct <= 2.0:
-        return "Atención (1–2%)", "Atención", "#FFD700"
-    elif dv_pct <= 5.0:
-        return "Anomalía (2–5%)", "Anomalía", "#FF8C00"
-    else:
-        return "Crítico (> 5%)", "Crítico", "#FF0000"
-
-
-def _diagnosticar_voltaje_vs_corriente(dv_pct: float, di_pct: float):
-    volt_desb = dv_pct > 1.0
-    corr_desb = di_pct > 3.0
-
-    if volt_desb and corr_desb:
-        return (
-            "Voltaje y corriente desbalanceados",
-            "Desbalance de voltaje (>1%) y corriente (>3%): revisar red/transformador y conexiones/equipo del pozo.",
-            "#FF4C4C",
-        )
-    if volt_desb and not corr_desb:
-        return (
-            "Solo voltaje desbalanceado",
-            "Desbalance de voltaje (>1%) con corriente balanceada (<=3%): revisar calidad de tensión en acometida o transformador.",
-            "#FFD700",
-        )
-    if not volt_desb and corr_desb:
-        return (
-            "Solo corriente desbalanceada",
-            "Voltaje balanceado (<=1%) con corriente desbalanceada (>3%): revisar motor, arrancador, cableado o carga hidráulica.",
-            "#FF8C00",
-        )
-    return (
-        "Balanceado",
-        "Voltaje (<=1%) y corriente (<=3%) dentro de rangos normales.",
-        "#00FF00",
-    )
-
-
-def _clasificar_tendencia_30d(di_actual: float, di_hace_30d):
-    if di_hace_30d is None or pd.isna(di_hace_30d):
-        return "Sin histórico 30d", "#9E9E9E"
-
-    actual_v = float(di_actual)
-    prev_v = float(di_hace_30d)
-    delta = actual_v - prev_v
-
-    if actual_v > 5.0 and prev_v > 5.0 and abs(delta) <= 2.5:
-        return "Anomalía persistente", "#FF8C00"
-    if prev_v <= 5.0 and actual_v > 5.0 and delta >= 2.5:
-        return "Deterioro reciente", "#FF4C4C"
-    if delta >= 1.5:
-        return "Empeorando", "#FF0000"
-    if abs(delta) <= 1.5:
-        return "Estable", "#00FF00"
-    return "Estable", "#00E5FF"
-
-
-def _fase_mayor_desviacion(
-    v1: float,
-    v2: float,
-    v3: float,
-    prom: float,
-    etiquetas=("L1", "L2", "L3"),
-    sin_decimales: bool = False,
-) -> str:
-    e1, e2, e3 = etiquetas
-    desv = {
-        e1: abs(v1 - prom),
-        e2: abs(v2 - prom),
-        e3: abs(v3 - prom),
-    }
-    fase_max = max(desv, key=desv.get)
-    vals = {e1: v1, e2: v2, e3: v3}
-    sentido = "arriba" if vals[fase_max] >= prom else "abajo"
-    if sin_decimales:
-        return f"{fase_max} ({int(round(vals[fase_max]))} V, {sentido})"
-    return f"{fase_max} ({vals[fase_max]:.2f} A, {sentido})"
-
-
-def _detectar_bajones_cfe(df_hist: pd.DataFrame, caida_min_pct: float = 15.0) -> dict:
-    resultado = {
-        "total_bajones": 0,
-        "min_voltaje_v": 0,
-        "max_caida_pct": 0.0,
-        "fechas_resumen": [],
-        "hay_cero_v": False,
-    }
-    if df_hist is None or df_hist.empty:
-        return resultado
-
-    cols_v = [c for c in ("V_L1 (V)", "V_L2 (V)", "V_L3 (V)") if c in df_hist.columns]
-    if not cols_v:
-        return resultado
-
-    v_mat = df_hist[cols_v].apply(pd.to_numeric, errors="coerce")
-    v_min_fase = v_mat.min(axis=1)
-    v_prom_serie = pd.to_numeric(df_hist.get("V_prom (V)"), errors="coerce")
-
-    validos = v_prom_serie[v_prom_serie > 50]
-    if validos.empty:
-        validos = v_min_fase[v_min_fase > 50]
-    if validos.empty:
-        return resultado
-
-    v_base = float(validos.median())
-    if v_base <= 0:
-        return resultado
-
-    umbral_v = v_base * (1.0 - (float(caida_min_pct) / 100.0))
-    es_bajon = (v_min_fase < umbral_v) & (v_min_fase >= 0)
-
-    eventos = []
-    en_evento = False
-    inicio_idx = None
-    min_v_evento = None
-
-    for idx_row, flag in enumerate(es_bajon.tolist()):
-        val_v = v_min_fase.iloc[idx_row]
-        if pd.isna(val_v):
-            val_v = v_base
-        if flag and not en_evento:
-            en_evento = True
-            inicio_idx = idx_row
-            min_v_evento = float(val_v)
-        elif flag and en_evento:
-            min_v_evento = min(min_v_evento, float(val_v))
-        elif not flag and en_evento:
-            en_evento = False
-            fin_idx = idx_row - 1
-            f_ini = df_hist["fecha"].iloc[inicio_idx]
-            f_fin = df_hist["fecha"].iloc[fin_idx]
-            caida_pct = max(0.0, ((v_base - min_v_evento) / v_base) * 100.0)
-            eventos.append({
-                "inicio": f_ini,
-                "fin": f_fin,
-                "min_v": int(round(min_v_evento)),
-                "caida_pct": round(caida_pct, 2),
-            })
-            inicio_idx = None
-            min_v_evento = None
-
-    if en_evento and inicio_idx is not None:
-        fin_idx = len(df_hist) - 1
-        f_ini = df_hist["fecha"].iloc[inicio_idx]
-        f_fin = df_hist["fecha"].iloc[fin_idx]
-        caida_pct = max(0.0, ((v_base - min_v_evento) / v_base) * 100.0)
-        eventos.append({
-            "inicio": f_ini,
-            "fin": f_fin,
-            "min_v": int(round(min_v_evento)),
-            "caida_pct": round(caida_pct, 2),
-        })
-
-    if not eventos:
-        return resultado
-
-    fechas_txt = []
-    for ev in eventos[-8:]:
-        fi = ev["inicio"].strftime("%d/%m/%Y %H:%M") if pd.notnull(ev["inicio"]) else "N/A"
-        ff = ev["fin"].strftime("%d/%m/%Y %H:%M") if pd.notnull(ev["fin"]) else "N/A"
-        rango_f = fi if fi == ff else f"{fi} a {ff}"
-        fechas_txt.append(f"{rango_f} (mín. {ev['min_v']} V, -{ev['caida_pct']:.1f}%)")
-
-    min_v_all = min(e["min_v"] for e in eventos)
-    resultado["total_bajones"] = len(eventos)
-    resultado["min_voltaje_v"] = min_v_all
-    resultado["max_caida_pct"] = max(e["caida_pct"] for e in eventos)
-    resultado["fechas_resumen"] = fechas_txt
-    resultado["hay_cero_v"] = min_v_all <= 0
-    return resultado
-
-
-def _extraer_eventos_suministro_detalle(df_hist: pd.DataFrame, bajones_info: dict, umbral_bajon_pct: float) -> list[dict]:
-    eventos = []
-    if df_hist is not None and not df_hist.empty:
-        cols_v = [c for c in ("V_L1 (V)", "V_L2 (V)", "V_L3 (V)") if c in df_hist.columns]
-        if cols_v and "fecha" in df_hist.columns:
-            v_mat = df_hist[cols_v].apply(pd.to_numeric, errors="coerce")
-            v_min_fase = v_mat.min(axis=1)
-            v_prom_serie = pd.to_numeric(df_hist.get("V_prom (V)"), errors="coerce")
-            validos = v_prom_serie[v_prom_serie > 50]
-            if validos.empty:
-                validos = v_min_fase[v_min_fase > 50]
-            if not validos.empty:
-                v_base = float(validos.median())
-                if v_base > 0:
-                    umbral_v = v_base * (1.0 - (float(umbral_bajon_pct) / 100.0))
-                    es_bajon = (v_min_fase < umbral_v) & (v_min_fase >= 0)
-                    en_ev = False
-                    ini_i = None
-                    min_v = None
-                    for i_r, flag in enumerate(es_bajon.tolist()):
-                        val_v = float(v_min_fase.iloc[i_r]) if pd.notna(v_min_fase.iloc[i_r]) else v_base
-                        if flag and not en_ev:
-                            en_ev = True
-                            ini_i = i_r
-                            min_v = val_v
-                        elif flag and en_ev:
-                            min_v = min(min_v, val_v)
-                        elif not flag and en_ev:
-                            en_ev = False
-                            fin_i = i_r - 1
-                            caida = max(0.0, ((v_base - min_v) / v_base) * 100.0)
-                            eventos.append({
-                                "ini": pd.to_datetime(df_hist["fecha"].iloc[ini_i], errors="coerce"),
-                                "fin": pd.to_datetime(df_hist["fecha"].iloc[fin_i], errors="coerce"),
-                                "min_v": int(round(min_v)),
-                                "caida_pct": round(caida, 1),
-                            })
-                            ini_i = None
-                            min_v = None
-                    if en_ev and ini_i is not None:
-                        fin_i = len(df_hist) - 1
-                        caida = max(0.0, ((v_base - min_v) / v_base) * 100.0)
-                        eventos.append({
-                            "ini": pd.to_datetime(df_hist["fecha"].iloc[ini_i], errors="coerce"),
-                            "fin": pd.to_datetime(df_hist["fecha"].iloc[fin_i], errors="coerce"),
-                            "min_v": int(round(min_v)),
-                            "caida_pct": round(caida, 1),
-                        })
-
-    filas = []
-    for ev in eventos[-6:]:
-        f_ini = ev["ini"]
-        f_fin = ev["fin"]
-        if pd.notnull(f_ini) and pd.notnull(f_fin):
-            if f_ini.date() == f_fin.date():
-                h_ini = f_ini.strftime("%H:%M")
-                h_fin = (f_fin + pd.Timedelta(hours=1)).strftime("%H:%M")
-                periodo_str = f"{f_ini.strftime('%d/%m/%Y')} {h_ini} – {h_fin}" if h_ini != h_fin else f"{f_ini.strftime('%d/%m/%Y')} {h_ini}"
+    for cmd, args in _tokenizar_path_d(d_str):
+        if cmd == "M" and len(args) == 2:
+            _add_move(args[0], args[1])
+        elif cmd == "m" and len(args) == 2:
+            _add_move(cur_x + args[0], cur_y + args[1])
+        elif cmd == "L" and len(args) == 2:
+            _add_line(args[0], args[1])
+        elif cmd == "l" and len(args) == 2:
+            _add_line(cur_x + args[0], cur_y + args[1])
+        elif cmd == "H" and len(args) == 1:
+            _add_line(args[0], cur_y)
+        elif cmd == "h" and len(args) == 1:
+            _add_line(cur_x + args[0], cur_y)
+        elif cmd == "V" and len(args) == 1:
+            _add_line(cur_x, args[0])
+        elif cmd == "v" and len(args) == 1:
+            _add_line(cur_x, cur_y + args[0])
+        elif cmd == "C" and len(args) == 6:
+            _add_cubic(args[0], args[1], args[2], args[3], args[4], args[5])
+        elif cmd == "c" and len(args) == 6:
+            _add_cubic(cur_x + args[0], cur_y + args[1], cur_x + args[2], cur_y + args[3], cur_x + args[4], cur_y + args[5])
+        elif cmd == "S" and len(args) == 4:
+            if last_cmd in ("C", "c", "S", "s") and last_ctrl_x is not None:
+                c1x = 2 * cur_x - last_ctrl_x
+                c1y = 2 * cur_y - last_ctrl_y
             else:
-                periodo_str = f"{f_ini.strftime('%d/%m/%Y %H:%M')} – {f_fin.strftime('%d/%m/%Y %H:%M')}"
-        else:
-            periodo_str = "Registro histórico (30d)"
+                c1x, c1y = cur_x, cur_y
+            _add_cubic(c1x, c1y, args[0], args[1], args[2], args[3])
+        elif cmd == "s" and len(args) == 4:
+            if last_cmd in ("C", "c", "S", "s") and last_ctrl_x is not None:
+                c1x = 2 * cur_x - last_ctrl_x
+                c1y = 2 * cur_y - last_ctrl_y
+            else:
+                c1x, c1y = cur_x, cur_y
+            _add_cubic(c1x, c1y, cur_x + args[0], cur_y + args[1], cur_x + args[2], cur_y + args[3])
+        elif cmd == "Q" and len(args) == 4:
+            _add_quad(args[0], args[1], args[2], args[3])
+        elif cmd == "q" and len(args) == 4:
+            _add_quad(cur_x + args[0], cur_y + args[1], cur_x + args[2], cur_y + args[3])
+        elif cmd == "T" and len(args) == 2:
+            if last_cmd in ("Q", "q", "T", "t") and last_ctrl_x is not None:
+                qx = 2 * cur_x - last_ctrl_x
+                qy = 2 * cur_y - last_ctrl_y
+            else:
+                qx, qy = cur_x, cur_y
+            _add_quad(qx, qy, args[0], args[1])
+        elif cmd == "t" and len(args) == 2:
+            if last_cmd in ("Q", "q", "T", "t") and last_ctrl_x is not None:
+                qx = 2 * cur_x - last_ctrl_x
+                qy = 2 * cur_y - last_ctrl_y
+            else:
+                qx, qy = cur_x, cur_y
+            _add_quad(qx, qy, cur_x + args[0], cur_y + args[1])
+        elif cmd in ("A", "a") and len(args) == 7:
+            rx, ry, rot_deg, large_arc, sweep, x_end, y_end = args
+            if cmd == "a":
+                x_end += cur_x
+                y_end += cur_y
+            rx = abs(rx)
+            ry = abs(ry)
+            if rx == 0 or ry == 0:
+                _add_line(x_end, y_end)
+            else:
+                phi = math.radians(rot_deg)
+                cos_p, sin_p = math.cos(phi), math.sin(phi)
+                dx2 = (cur_x - x_end) / 2.0
+                dy2 = (cur_y - y_end) / 2.0
+                x1p = cos_p * dx2 + sin_p * dy2
+                y1p = -sin_p * dx2 + cos_p * dy2
+                num = max(0.0, rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p)
+                den = max(1e-9, rx * rx * y1p * y1p + ry * ry * x1p * x1p)
+                sgn = -1.0 if int(large_arc) == int(sweep) else 1.0
+                factor = sgn * math.sqrt(num / den)
+                cxp = factor * (rx * y1p / ry)
+                cyp = factor * (-ry * x1p / rx)
+                cx = cos_p * cxp - sin_p * cyp + (cur_x + x_end) / 2.0
+                cy = sin_p * cxp + cos_p * cyp + (cur_y + y_end) / 2.0
 
-        if ev["min_v"] <= 0:
-            comp_str = "Caída hasta 0 V (-100.0%)"
-        else:
-            comp_str = f"Mínimo {ev['min_v']} V (-{ev['caida_pct']:.1f}%)"
+                def _ang(ux, uy, vx, vy):
+                    dot = ux * vx + uy * vy
+                    ln = math.sqrt(max(1e-12, (ux * ux + uy * uy) * (vx * vx + vy * vy)))
+                    ang = math.acos(max(-1.0, min(1.0, dot / ln)))
+                    return -ang if (ux * vy - uy * vx) < 0 else ang
 
-        filas.append({
-            "periodo": periodo_str,
-            "comportamiento": comp_str,
-            "min_v": ev["min_v"],
-            "fecha_dt": f_ini if pd.notnull(f_ini) else pd.Timestamp.now(),
-        })
+                a1 = _ang(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry)
+                da = _ang((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry)
+                if int(sweep) == 0 and da > 0:
+                    da -= 2 * math.pi
+                elif int(sweep) == 1 and da < 0:
+                    da += 2 * math.pi
 
-    if not filas and bajones_info.get("fechas_resumen"):
-        for txt_ev in bajones_info["fechas_resumen"][-6:]:
-            m_v = re.search(r"mín\.\s*(\d+)\s*V", txt_ev)
-            m_c = re.search(r"-([\d.]+)%", txt_ev)
-            v_num = int(m_v.group(1)) if m_v else 0
-            c_num = float(m_c.group(1)) if m_c else (100.0 if v_num <= 0 else 0.0)
-            comp = "Caída hasta 0 V (-100.0%)" if v_num <= 0 else f"Mínimo {v_num} V (-{c_num:.1f}%)"
-            filas.append({
-                "periodo": txt_ev.split("(")[0].strip(),
-                "comportamiento": comp,
-                "min_v": v_num,
-                "fecha_dt": pd.Timestamp.now(),
-            })
+                n_seg = max(8, int(abs(da) / (math.pi / 12)))
+                for s_i in range(1, n_seg + 1):
+                    th = a1 + da * (s_i / n_seg)
+                    px_val = cx + cos_p * rx * math.cos(th) - sin_p * ry * math.sin(th)
+                    py_val = cy + sin_p * rx * math.cos(th) + cos_p * ry * math.sin(th)
+                    verts.append((px_val, py_val))
+                    codes.append(MplPath.LINETO)
+                cur_x, cur_y = float(x_end), float(y_end)
+        elif cmd in ("Z", "z"):
+            verts.append((start_x, start_y))
+            codes.append(MplPath.CLOSEPOLY)
+            cur_x, cur_y = start_x, start_y
 
-    return filas
+        if cmd not in ("S", "s", "C", "c", "Q", "q", "T", "t"):
+            last_ctrl_x = last_ctrl_y = None
+        last_cmd = cmd
 
-
-def _construir_datos_informe_miaa(
-    pozo_nombre: str,
-    info_p: dict,
-    df_hist_p: pd.DataFrame,
-    bajones_info: dict,
-    umbral_bajon_pct: float,
-) -> dict:
-    meses_es = {
-        1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio",
-        7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
-    }
-    ahora = datetime.now()
-    periodo_eval = f"Evaluación del comportamiento eléctrico – {meses_es.get(ahora.month, '')} {ahora.year}"
-    codigo_pozo_limpio = re.sub(r"[^A-Za-z0-9_-]", "", str(pozo_nombre).upper()) or "POZO"
-    folio_txt = f"Folio: IE-{ahora.strftime('%Y-%m%d')}-001"
-    fecha_txt = f"Fecha: {ahora.strftime('%d/%m/%Y')}"
-
-    di_val = float(info_p.get("D_I (%)") or 0.0)
-    tiene_dv = info_p.get("D_V (%)") is not None and pd.notna(info_p.get("D_V (%)"))
-    dv_val = float(info_p.get("D_V (%)")) if tiene_dv else 0.0
-
-    l1_val = float(info_p.get("I1 (A)") or 0.0)
-    l2_val = float(info_p.get("I2 (A)") or 0.0)
-    l3_val = float(info_p.get("I3 (A)") or 0.0)
-    iprom_val = float(info_p.get("I_prom (A)") or ((l1_val + l2_val + l3_val) / 3.0))
-
-    fases_i = {"L1": l1_val, "L2": l2_val, "L3": l3_val}
-    fase_max_i = max(fases_i, key=fases_i.get)
-    imax_val = fases_i[fase_max_i]
-
-    if di_val > 10.0 or dv_val > 5.0:
-        cond_adjetivo = "crítica"
-        estado_di_lbl = "Crítico"
-        color_di = "#DC2626"
-    elif di_val > 5.0 or dv_val > 2.0:
-        cond_adjetivo = "de anomalía"
-        estado_di_lbl = "Anomalía"
-        color_di = "#EA580C"
-    elif di_val > 3.0 or dv_val > 1.0:
-        cond_adjetivo = "de atención"
-        estado_di_lbl = "Atención"
-        color_di = "#CA8A04"
-    else:
-        cond_adjetivo = "normal"
-        estado_di_lbl = "Normal"
-        color_di = "#16A34A"
-
-    estado_dv_lbl = "Dentro de rango" if (not tiene_dv or dv_val <= 2.0) else "Fuera de rango"
-    color_dv = "#16A34A" if (not tiene_dv or dv_val <= 2.0) else "#DC2626"
-
-    eventos_detalle = _extraer_eventos_suministro_detalle(df_hist_p, bajones_info, umbral_bajon_pct)
-    n_eventos = max(int(bajones_info.get("total_bajones") or 0), len(eventos_detalle))
-
-    resumen_txt = (
-        f"Se identificó una condición {cond_adjetivo} en el Pozo {pozo_nombre}, derivada de un desbalance de corriente del "
-        f"{di_val:.2f} %, principalmente en la fase {fase_max_i}, con una corriente promedio de {iprom_val:.2f} A. Adicionalmente, "
-        f"se registraron {n_eventos} eventos de calidad del suministro eléctrico durante el periodo analizado."
-    )
-    alerta_txt = "Se recomienda una inspección electromecánica prioritaria para verificar conexiones, protecciones y estado del motor."
-
-    if eventos_detalle:
-        mins_v = [e["min_v"] for e in eventos_detalle]
-        min_v_lo = min(mins_v)
-        min_v_hi = max(mins_v)
-        rango_v_txt = f"{min_v_lo} V" if min_v_lo == min_v_hi else f"{min_v_lo}–{min_v_hi} V"
-        hallazgo_3_txt = (
-            f"{n_eventos} eventos de tensión con caídas hasta 0 V y mínimo de {rango_v_txt}."
-            if min_v_lo == 0
-            else f"{n_eventos} eventos de tensión con mínimo de {rango_v_txt}."
-        )
-    else:
-        hallazgo_3_txt = f"{n_eventos} eventos de tensión detectados en el periodo analizado."
-
-    dv_display_str = f"{dv_val:.2f} %" if tiene_dv else "N/A"
-    hallazgos_principales = [
-        f"Desbalance de corriente del {di_val:.2f} %, con mayor afectación en la fase {fase_max_i}.",
-        f"Desbalance de voltaje dentro de parámetros aceptables ({dv_display_str})." if tiene_dv else "Sin lectura activa de desbalance de voltaje en la medición actual.",
-        hallazgo_3_txt,
-    ]
-
-    tabla_parametros = [
-        ("Corriente Promedio General", f"{iprom_val:.2f} A"),
-        (f"Corriente Máxima ({fase_max_i})", f"{imax_val:.2f} A"),
-        ("Desbalance de Corriente", f"{di_val:.2f} %"),
-        ("Desbalance de Voltaje", dv_display_str),
-    ]
-
-    diagnostico_tecnico = (
-        f"Se confirma una anomalía significativa en la corriente eléctrica, con desbalance del {di_val:.2f} %, "
-        f"lo que indica una posible falla en el sistema eléctrico del pozo, principalmente en la fase {fase_max_i}."
-    )
-
-    acciones_prioritarias = [
-        "Inspeccionar conexiones, terminales y contactores.",
-        "Verificar el arrancador y las protecciones eléctricas.",
-        "Realizar pruebas de diagnóstico al motor.",
-        "Validar la calidad del suministro eléctrico y los eventos históricos.",
-        "Dar seguimiento al desequilibrio de corriente.",
-    ]
-
-    dv_concl_str = f"{dv_val:.2f} %" if tiene_dv else "0.00 %"
-    conclusion_ejecutiva = (
-        f"El Pozo {pozo_nombre} presenta una anomalía de desbalance de corriente ({di_val:.2f} %), frente a un "
-        f"desbalance de voltaje de {dv_concl_str} en la medición actual. Se recomienda realizar una inspección "
-        f"electromecánica prioritaria para identificar el origen de la anomalía y reducir el riesgo de "
-        f"interrupciones operativas y daños al equipo."
-    )
-
-    return {
-        "pozo_nombre": pozo_nombre,
-        "codigo_pozo": codigo_pozo_limpio,
-        "periodo_eval": periodo_eval,
-        "folio_txt": folio_txt,
-        "fecha_txt": fecha_txt,
-        "di_val": di_val,
-        "dv_val": dv_val,
-        "tiene_dv": tiene_dv,
-        "iprom_val": iprom_val,
-        "imax_val": imax_val,
-        "l1_val": l1_val,
-        "l2_val": l2_val,
-        "l3_val": l3_val,
-        "fase_max_i": fase_max_i,
-        "estado_di_lbl": estado_di_lbl,
-        "estado_dv_lbl": estado_dv_lbl,
-        "color_di": color_di,
-        "color_dv": color_dv,
-        "n_eventos": n_eventos,
-        "resumen_txt": resumen_txt,
-        "alerta_txt": alerta_txt,
-        "hallazgos_principales": hallazgos_principales,
-        "tabla_parametros": tabla_parametros,
-        "eventos_detalle": eventos_detalle,
-        "diagnostico_tecnico": diagnostico_tecnico,
-        "acciones_prioritarias": acciones_prioritarias,
-        "conclusion_ejecutiva": conclusion_ejecutiva,
-        "lema_pie": "Agua para hoy, bienestar para mañana",
-        "area_pie_1": "Área de Análisis y Monitoreo",
-        "area_pie_2": "Dirección de Operación",
-    }
+    if not verts:
+        return None
+    return MplPath(verts, codes)
 
 
-def _dibujar_logo_miaa_mpl(fig, ax, left: float, bottom: float, width: float, height: float, fallback_x: float, fallback_y: float, escala: float = 1.0):
-    logo_bytes = _cargar_logo_miaa_png_bytes()
-    if logo_bytes:
+def _color_svg_val(val_str: str | None, default_hex: str | None) -> str | None:
+    if val_str is None:
+        return default_hex
+    s = val_str.strip().lower()
+    if s in ("", "none", "transparent"):
+        return None
+    if s.startswith("url("):
+        return default_hex
+    return val_str.strip()
+
+
+def _dibujar_logo_miaa_mpl(
+    fig,
+    ax,
+    left: float,
+    bottom: float,
+    width: float,
+    height: float,
+    fallback_x: float,
+    fallback_y: float,
+    escala: float = 1.0,
+):
+    # 1) Si existe PNG renderizado por cairosvg o svglib, lo usamos directo
+    logo_png = _cargar_logo_miaa_png_bytes()
+    if logo_png:
         try:
             from PIL import Image
-            img_pil = Image.open(io.BytesIO(logo_bytes)).convert("RGBA")
+            img_pil = Image.open(io.BytesIO(logo_png)).convert("RGBA")
             ax_logo = fig.add_axes([left, bottom, width, height])
             ax_logo.set_axis_off()
             ax_logo.imshow(img_pil)
@@ -6707,6 +6467,142 @@ def _dibujar_logo_miaa_mpl(fig, ax, left: float, bottom: float, width: float, he
         except Exception:
             pass
 
+    # 2) Renderizado vectorial directo del LogoMIAA.svg descargado desde GitHub
+    svg_txt = _descargar_svg_logo_miaa()
+    if svg_txt:
+        try:
+            root = ET.fromstring(svg_txt)
+            vx, vy, vw, vh = _parsear_viewbox_y_dimensiones(root)
+            ax_svg = fig.add_axes([left, bottom, width, height])
+            ax_svg.set_axis_off()
+            ax_svg.set_facecolor("none")
+            ax_svg.set_xlim(vx, vx + vw)
+            ax_svg.set_ylim(vy + vh, vy)
+            ax_svg.set_aspect("equal", adjustable="box")
+
+            dibujo_algo = False
+            for elem in root.iter():
+                tag_local = elem.tag.split("}")[-1].lower()
+                fill_col = _color_svg_val(elem.attrib.get("fill"), "#1256A8")
+                stroke_col = _color_svg_val(elem.attrib.get("stroke"), None)
+                try:
+                    op_val = float(elem.attrib.get("opacity", elem.attrib.get("fill-opacity", 1.0)))
+                except ValueError:
+                    op_val = 1.0
+                try:
+                    lw_val = float(elem.attrib.get("stroke-width", 1.0))
+                except ValueError:
+                    lw_val = 1.0
+
+                if tag_local == "path" and elem.attrib.get("d"):
+                    mpl_p = _path_d_a_mpl_path(elem.attrib["d"])
+                    if mpl_p is not None:
+                        ax_svg.add_patch(PathPatch(
+                            mpl_p,
+                            facecolor=fill_col if fill_col else "none",
+                            edgecolor=stroke_col if stroke_col else "none",
+                            lw=lw_val,
+                            alpha=op_val,
+                        ))
+                        dibujo_algo = True
+                elif tag_local == "polygon" and elem.attrib.get("points"):
+                    pts_nums = [float(p) for p in re.split(r"[,\s]+", elem.attrib["points"].strip()) if p]
+                    pts = [(pts_nums[i], pts_nums[i + 1]) for i in range(0, len(pts_nums) - 1, 2)]
+                    if len(pts) >= 3:
+                        ax_svg.add_patch(MplPolygon(
+                            pts,
+                            closed=True,
+                            facecolor=fill_col if fill_col else "none",
+                            edgecolor=stroke_col if stroke_col else "none",
+                            lw=lw_val,
+                            alpha=op_val,
+                        ))
+                        dibujo_algo = True
+                elif tag_local == "polyline" and elem.attrib.get("points"):
+                    pts_nums = [float(p) for p in re.split(r"[,\s]+", elem.attrib["points"].strip()) if p]
+                    pts = [(pts_nums[i], pts_nums[i + 1]) for i in range(0, len(pts_nums) - 1, 2)]
+                    if len(pts) >= 2:
+                        ax_svg.add_patch(MplPolygon(
+                            pts,
+                            closed=False,
+                            facecolor="none",
+                            edgecolor=stroke_col or fill_col or "#1256A8",
+                            lw=lw_val,
+                            alpha=op_val,
+                        ))
+                        dibujo_algo = True
+                elif tag_local == "rect":
+                    rx_p = float(elem.attrib.get("x", 0.0))
+                    ry_p = float(elem.attrib.get("y", 0.0))
+                    rw_p = float(elem.attrib.get("width", 0.0))
+                    rh_p = float(elem.attrib.get("height", 0.0))
+                    if rw_p > 0 and rh_p > 0:
+                        ax_svg.add_patch(Rectangle(
+                            (rx_p, ry_p),
+                            rw_p,
+                            rh_p,
+                            facecolor=fill_col if fill_col else "none",
+                            edgecolor=stroke_col if stroke_col else "none",
+                            lw=lw_val,
+                            alpha=op_val,
+                        ))
+                        dibujo_algo = True
+                elif tag_local == "circle":
+                    cx_p = float(elem.attrib.get("cx", 0.0))
+                    cy_p = float(elem.attrib.get("cy", 0.0))
+                    r_p = float(elem.attrib.get("r", 0.0))
+                    if r_p > 0:
+                        ax_svg.add_patch(Circle(
+                            (cx_p, cy_p),
+                            r_p,
+                            facecolor=fill_col if fill_col else "none",
+                            edgecolor=stroke_col if stroke_col else "none",
+                            lw=lw_val,
+                            alpha=op_val,
+                        ))
+                        dibujo_algo = True
+                elif tag_local == "ellipse":
+                    cx_p = float(elem.attrib.get("cx", 0.0))
+                    cy_p = float(elem.attrib.get("cy", 0.0))
+                    rx_p = float(elem.attrib.get("rx", 0.0))
+                    ry_p = float(elem.attrib.get("ry", 0.0))
+                    if rx_p > 0 and ry_p > 0:
+                        ax_svg.add_patch(Ellipse(
+                            (cx_p, cy_p),
+                            rx_p * 2.0,
+                            ry_p * 2.0,
+                            facecolor=fill_col if fill_col else "none",
+                            edgecolor=stroke_col if stroke_col else "none",
+                            lw=lw_val,
+                            alpha=op_val,
+                        ))
+                        dibujo_algo = True
+                elif tag_local == "text" and (elem.text and elem.text.strip()):
+                    tx_p = float(elem.attrib.get("x", 0.0))
+                    ty_p = float(elem.attrib.get("y", 0.0))
+                    try:
+                        fs_p = float(re.search(r"([0-9]+(?:\.[0-9]+)?)", elem.attrib.get("font-size", "12")).group(1))
+                    except Exception:
+                        fs_p = 12.0
+                    ax_svg.text(
+                        tx_p,
+                        ty_p,
+                        elem.text.strip(),
+                        color=fill_col or "#0B3C78",
+                        fontsize=max(6.0, fs_p * 0.65),
+                        fontweight="bold" if "bold" in str(elem.attrib.get("font-weight", "")).lower() else "normal",
+                        va="bottom",
+                        ha="left",
+                    )
+                    dibujo_algo = True
+
+            if dibujo_algo:
+                return
+            plt.close(ax_svg.figure) if False else None
+        except Exception:
+            pass
+
+    # 3) Respaldo geométrico si no hay red o el SVG no contiene elementos gráficos
     r = 0.022 * escala
     gota = MplPolygon(
         [
@@ -6760,7 +6656,7 @@ def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFram
     texto_gris = "#475569"
 
     if num_pag == 1:
-        _dibujar_logo_miaa_mpl(fig, ax, left=0.032, bottom=0.908, width=0.195, height=0.068, fallback_x=0.065, fallback_y=0.942, escala=1.05)
+        _dibujar_logo_miaa_mpl(fig, ax, left=0.035, bottom=0.910, width=0.190, height=0.065, fallback_x=0.065, fallback_y=0.942, escala=1.05)
         ax.plot([0.235, 0.235], [0.912, 0.972], color=gris_borde, lw=1.2, transform=ax.transAxes)
         ax.text(0.25, 0.958, "INFORME EJECUTIVO", transform=ax.transAxes, fontsize=13.5, fontweight="bold", color=azul_osc, va="center")
         ax.text(0.25, 0.938, "DIAGNÓSTICO ELECTROMECÁNICO DE POZO", transform=ax.transAxes, fontsize=9.5, fontweight="bold", color=azul_med, va="center")
@@ -6776,19 +6672,21 @@ def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFram
         # RESUMEN EJECUTIVO
         ax.add_patch(Rectangle((0.035, 0.816), 0.93, 0.026, facecolor=azul_med, edgecolor="none", transform=ax.transAxes))
         ax.text(0.048, 0.829, "☑  RESUMEN EJECUTIVO", transform=ax.transAxes, fontsize=9.5, fontweight="bold", color="#FFFFFF", va="center")
-        ax.text(0.042, 0.788, data_inf["resumen_txt"], transform=ax.transAxes, fontsize=9.3, color=texto_osc, va="center", wrap=True)
+        resumen_envuelto = textwrap.fill(data_inf["resumen_txt"], width=112)
+        ax.text(0.042, 0.788, resumen_envuelto, transform=ax.transAxes, fontsize=9.1, color=texto_osc, va="center", linespacing=1.22)
 
         ax.add_patch(FancyBboxPatch(
-            (0.035, 0.736), 0.93, 0.032,
+            (0.035, 0.732), 0.93, 0.036,
             boxstyle="round,pad=0.003,rounding_size=0.005",
             facecolor="#FEF2F2", edgecolor="#FCA5A5", lw=1.0, transform=ax.transAxes,
         ))
-        ax.add_patch(Rectangle((0.035, 0.736), 0.008, 0.032, facecolor="#DC2626", edgecolor="none", transform=ax.transAxes))
-        ax.text(0.054, 0.752, f"⚠   {data_inf['alerta_txt']}", transform=ax.transAxes, fontsize=9.2, fontweight="bold", color="#B91C1C", va="center")
+        ax.add_patch(Rectangle((0.035, 0.732), 0.008, 0.036, facecolor="#DC2626", edgecolor="none", transform=ax.transAxes))
+        alerta_envuelta = textwrap.fill(f"⚠   {data_inf['alerta_txt']}", width=106)
+        ax.text(0.052, 0.750, alerta_envuelta, transform=ax.transAxes, fontsize=8.8, fontweight="bold", color="#B91C1C", va="center", linespacing=1.18)
 
         # INDICADORES CLAVE
-        ax.add_patch(Rectangle((0.035, 0.696), 0.93, 0.026, facecolor=azul_med, edgecolor="none", transform=ax.transAxes))
-        ax.text(0.048, 0.709, "▮  INDICADORES CLAVE", transform=ax.transAxes, fontsize=9.5, fontweight="bold", color="#FFFFFF", va="center")
+        ax.add_patch(Rectangle((0.035, 0.694), 0.93, 0.026, facecolor=azul_med, edgecolor="none", transform=ax.transAxes))
+        ax.text(0.048, 0.707, "▮  INDICADORES CLAVE", transform=ax.transAxes, fontsize=9.5, fontweight="bold", color="#FFFFFF", va="center")
 
         dv_k_str = f"{data_inf['dv_val']:.2f} %" if data_inf["tiene_dv"] else "N/A"
         kpis = [
@@ -6801,18 +6699,18 @@ def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFram
         gap_k = (0.93 - ancho_k * 4) / 3.0
         for idx_k, (tit_k, val_k, sub_k, col_k) in enumerate(kpis):
             xk = 0.035 + idx_k * (ancho_k + gap_k)
-            ax.add_patch(Rectangle((xk, 0.606), ancho_k, 0.080, facecolor=gris_suave, edgecolor=gris_borde, lw=0.9, transform=ax.transAxes))
-            ax.add_patch(Rectangle((xk, 0.664), ancho_k, 0.022, facecolor=azul_med, edgecolor="none", transform=ax.transAxes))
-            ax.text(xk + ancho_k / 2.0, 0.675, tit_k, transform=ax.transAxes, fontsize=7.6, fontweight="bold", color="#FFFFFF", va="center", ha="center")
-            ax.text(xk + ancho_k / 2.0, 0.640, val_k, transform=ax.transAxes, fontsize=14.5, fontweight="bold", color=col_k, va="center", ha="center")
-            ax.text(xk + ancho_k / 2.0, 0.616, sub_k, transform=ax.transAxes, fontsize=7.8, fontweight="bold", color=col_k if idx_k < 2 else texto_gris, va="center", ha="center")
+            ax.add_patch(Rectangle((xk, 0.604), ancho_k, 0.080, facecolor=gris_suave, edgecolor=gris_borde, lw=0.9, transform=ax.transAxes))
+            ax.add_patch(Rectangle((xk, 0.662), ancho_k, 0.022, facecolor=azul_med, edgecolor="none", transform=ax.transAxes))
+            ax.text(xk + ancho_k / 2.0, 0.673, tit_k, transform=ax.transAxes, fontsize=7.6, fontweight="bold", color="#FFFFFF", va="center", ha="center")
+            ax.text(xk + ancho_k / 2.0, 0.638, val_k, transform=ax.transAxes, fontsize=14.5, fontweight="bold", color=col_k, va="center", ha="center")
+            ax.text(xk + ancho_k / 2.0, 0.614, sub_k, transform=ax.transAxes, fontsize=7.8, fontweight="bold", color=col_k if idx_k < 2 else texto_gris, va="center", ha="center")
 
         # ANALISIS GRAFICO
-        ax.add_patch(Rectangle((0.035, 0.566), 0.93, 0.026, facecolor=azul_med, edgecolor="none", transform=ax.transAxes))
-        ax.text(0.048, 0.579, "📈  ANÁLISIS GRÁFICO", transform=ax.transAxes, fontsize=9.5, fontweight="bold", color="#FFFFFF", va="center")
+        ax.add_patch(Rectangle((0.035, 0.564), 0.93, 0.026, facecolor=azul_med, edgecolor="none", transform=ax.transAxes))
+        ax.text(0.048, 0.577, "📈  ANÁLISIS GRÁFICO", transform=ax.transAxes, fontsize=9.5, fontweight="bold", color="#FFFFFF", va="center")
 
         # Subgráfico 1: Corrientes y Tensiones
-        ax_c1 = fig.add_axes([0.095, 0.398, 0.805, 0.140])
+        ax_c1 = fig.add_axes([0.095, 0.396, 0.805, 0.140])
         ax_c1.set_facecolor("#FFFFFF")
         ax_c1.spines["top"].set_visible(False)
         if df_hist_p is not None and not df_hist_p.empty and "fecha" in df_hist_p.columns:
@@ -6895,7 +6793,7 @@ def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFram
 
     else:
         # --- PAGINA 2 ---
-        _dibujar_logo_miaa_mpl(fig, ax, left=0.032, bottom=0.908, width=0.195, height=0.068, fallback_x=0.065, fallback_y=0.942, escala=1.05)
+        _dibujar_logo_miaa_mpl(fig, ax, left=0.035, bottom=0.910, width=0.190, height=0.065, fallback_x=0.065, fallback_y=0.942, escala=1.05)
         ax.text(0.965, 0.952, f"Informe Ejecutivo – Pozo {data_inf['pozo_nombre']}", transform=ax.transAxes, fontsize=13, fontweight="bold", color=azul_osc, va="center", ha="right")
         ax.text(0.965, 0.930, "Diagnóstico Electromecánico", transform=ax.transAxes, fontsize=9.5, color=texto_gris, va="center", ha="right")
         ax.plot([0.035, 0.965], [0.905, 0.905], color=azul_med, lw=1.8, transform=ax.transAxes)
@@ -6972,7 +6870,7 @@ def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFram
         ax.text(0.035, y_after_ev, "✓  Diagnóstico Técnico", transform=ax.transAxes, fontsize=10.0, fontweight="bold", color="#15803D", va="center")
         ax.add_patch(Rectangle((0.035, y_after_ev - 0.046), 0.93, 0.034, facecolor="#F0FDF4", edgecolor="#BBF7D0", lw=0.8, transform=ax.transAxes))
         ax.add_patch(Rectangle((0.035, y_after_ev - 0.046), 0.007, 0.034, facecolor="#16A34A", edgecolor="none", transform=ax.transAxes))
-        ax.text(0.052, y_after_ev - 0.029, data_inf["diagnostico_tecnico"], transform=ax.transAxes, fontsize=8.6, color=texto_osc, va="center", wrap=True)
+        ax.text(0.052, y_after_ev - 0.029, textwrap.fill(data_inf["diagnostico_tecnico"], width=112), transform=ax.transAxes, fontsize=8.4, color=texto_osc, va="center", linespacing=1.18)
 
         y_acc_bar = y_after_ev - 0.082
         ax.add_patch(Rectangle((0.035, y_acc_bar), 0.93, 0.026, facecolor=azul_med, edgecolor="none", transform=ax.transAxes))
@@ -6986,13 +6884,13 @@ def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFram
         y_conc_bar = y_a - 0.012
         ax.add_patch(Rectangle((0.035, y_conc_bar), 0.93, 0.026, facecolor=azul_med, edgecolor="none", transform=ax.transAxes))
         ax.text(0.048, y_conc_bar + 0.013, "💡  CONCLUSIÓN EJECUTIVA", transform=ax.transAxes, fontsize=9.5, fontweight="bold", color="#FFFFFF", va="center")
-        ax.text(0.042, y_conc_bar - 0.030, data_inf["conclusion_ejecutiva"], transform=ax.transAxes, fontsize=8.8, color=texto_osc, va="center", wrap=True)
+        ax.text(0.042, y_conc_bar - 0.032, textwrap.fill(data_inf["conclusion_ejecutiva"], width=114), transform=ax.transAxes, fontsize=8.6, color=texto_osc, va="center", linespacing=1.20)
 
         # Pie página 2
         ax.plot([0.035, 0.965], [0.064, 0.064], color=gris_borde, lw=1.0, transform=ax.transAxes)
         ax.text(0.035, 0.048, data_inf["area_pie_1"], transform=ax.transAxes, fontsize=8.8, fontweight="bold", color=azul_osc, va="center")
         ax.text(0.035, 0.031, data_inf["area_pie_2"], transform=ax.transAxes, fontsize=8.2, color=texto_gris, va="center")
-        _dibujar_logo_miaa_mpl(fig, ax, left=0.735, bottom=0.018, width=0.135, height=0.042, fallback_x=0.78, fallback_y=0.042, escala=0.72)
+        _dibujar_logo_miaa_mpl(fig, ax, left=0.735, bottom=0.016, width=0.135, height=0.044, fallback_x=0.78, fallback_y=0.042, escala=0.72)
         ax.text(0.965, 0.040, "Página 2 de 2", transform=ax.transAxes, fontsize=8.8, fontweight="bold", color=texto_gris, va="center", ha="right")
 
     img_buf = io.BytesIO()
@@ -7006,7 +6904,6 @@ def _generar_pdf_miaa_dos_paginas(data_inf: dict, df_hist_p: pd.DataFrame) -> by
     png_p1 = _render_pagina_miaa_mpl(1, data_inf, df_hist_p)
     png_p2 = _render_pagina_miaa_mpl(2, data_inf, df_hist_p)
 
-    # 1) Intento con reportlab embebiendo ambas páginas PNG a tamaño carta
     try:
         from reportlab.lib.pagesizes import letter
         from reportlab.lib.utils import ImageReader
@@ -7023,7 +6920,6 @@ def _generar_pdf_miaa_dos_paginas(data_inf: dict, df_hist_p: pd.DataFrame) -> by
     except Exception:
         pass
 
-    # 2) Respaldo directo con Pillow si reportlab no está instalado
     try:
         from PIL import Image
 
