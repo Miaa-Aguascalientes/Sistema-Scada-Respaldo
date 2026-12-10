@@ -6598,7 +6598,6 @@ def _dibujar_logo_miaa_mpl(
 
             if dibujo_algo:
                 return
-            plt.close(ax_svg.figure) if False else None
         except Exception:
             pass
 
@@ -6639,6 +6638,499 @@ def _dibujar_logo_miaa_mpl(
         ha="left",
         linespacing=1.05,
     )
+
+
+@st.dialog("🔐 Acceso a Análisis Energético")
+def _modal_password_energetico():
+    st.write("Ingresa la contraseña para acceder a **Análisis Energético**:")
+    with st.form("form_modal_energetico", clear_on_submit=True):
+        clave = st.text_input("Contraseña", type="password", key="input_pwd_modal_energetico")
+        col_ok, col_cancel = st.columns(2)
+        with col_ok:
+            confirmar = st.form_submit_button("Entrar", use_container_width=True)
+        with col_cancel:
+            cancelar = st.form_submit_button("Cancelar", use_container_width=True)
+
+    if cancelar:
+        st.session_state.solicitar_clave_energetico = False
+        st.rerun()
+
+    if confirmar:
+        if hmac.compare_digest(str(clave or ""), CLAVE_ENERGETICO):
+            st.session_state.acceso_energetico_ok = True
+            st.session_state.solicitar_clave_energetico = False
+            st.rerun()
+        else:
+            st.error("Contraseña incorrecta.")
+
+
+def _desempaquetar_scada(lectura):
+    if not isinstance(lectura, (tuple, list)) or len(lectura) == 0:
+        return 0.0, "N/A", False
+    raw_val = lectura[0]
+    fecha_str = str(lectura[1]) if len(lectura) > 1 and lectura[1] is not None else "N/A"
+    if raw_val is None or (isinstance(raw_val, float) and pd.isna(raw_val)):
+        return 0.0, fecha_str, False
+    try:
+        return float(raw_val), fecha_str, True
+    except (TypeError, ValueError):
+        return 0.0, fecha_str, False
+
+
+def _indexar_scada_normalizado(mapa_scada: dict) -> dict:
+    idx = {}
+    if not isinstance(mapa_scada, dict):
+        return idx
+    for k, v in mapa_scada.items():
+        if k is None:
+            continue
+        k_str = str(k).strip()
+        if not k_str:
+            continue
+        idx[k_str] = v
+        idx.setdefault(k_str.upper(), v)
+    return idx
+
+
+def _buscar_lectura_scada(mapa_scada: dict, idx_norm: dict, tag: str):
+    if not tag:
+        return None
+    t = str(tag).strip()
+    if not t:
+        return None
+    if isinstance(mapa_scada, dict) and t in mapa_scada:
+        return mapa_scada[t]
+    return idx_norm.get(t) or idx_norm.get(t.upper())
+
+
+def _calcular_desbalance_3fases(v1: float, v2: float, v3: float, decimales: int = 2):
+    prom = (v1 + v2 + v3) / 3.0
+    if prom <= 0:
+        return 0.0, 0.0, 0.0
+    max_desv_abs = max(abs(v1 - prom), abs(v2 - prom), abs(v3 - prom))
+    pct = (max_desv_abs / prom) * 100.0
+    if decimales == 0:
+        return int(round(float(prom))), int(round(float(max_desv_abs))), round(float(pct), 2)
+    return round(float(prom), decimales), round(float(max_desv_abs), decimales), round(float(pct), 2)
+
+
+def _clasificar_desbalance_corriente(di_pct: float):
+    if di_pct <= 3.0:
+        return "0–3 % (Normal)", "Normal", "#00FF00"
+    elif di_pct <= 5.0:
+        return "3–5 % (Atención)", "Atención", "#FFD700"
+    elif di_pct <= 10.0:
+        return "5–10 % (Anomalía)", "Anomalía", "#FF8C00"
+    else:
+        return "> 10 % (Crítico)", "Crítico", "#FF0000"
+
+
+def _clasificar_desbalance_voltaje(dv_pct: float):
+    if dv_pct <= 1.0:
+        return "Normal (<= 1%)", "Normal", "#00FF00"
+    elif dv_pct <= 2.0:
+        return "Atención (1–2%)", "Atención", "#FFD700"
+    elif dv_pct <= 5.0:
+        return "Anomalía (2–5%)", "Anomalía", "#FF8C00"
+    else:
+        return "Crítico (> 5%)", "Crítico", "#FF0000"
+
+
+def _diagnosticar_voltaje_vs_corriente(dv_pct: float, di_pct: float):
+    volt_desb = dv_pct > 1.0
+    corr_desb = di_pct > 3.0
+
+    if volt_desb and corr_desb:
+        return (
+            "Voltaje y corriente desbalanceados",
+            "Desbalance de voltaje (>1%) y corriente (>3%): revisar red/transformador y conexiones/equipo del pozo.",
+            "#FF4C4C",
+        )
+    if volt_desb and not corr_desb:
+        return (
+            "Solo voltaje desbalanceado",
+            "Desbalance de voltaje (>1%) con corriente balanceada (<=3%): revisar calidad de tensión en acometida o transformador.",
+            "#FFD700",
+        )
+    if not volt_desb and corr_desb:
+        return (
+            "Solo corriente desbalanceada",
+            "Voltaje balanceado (<=1%) con corriente desbalanceada (>3%): revisar motor, arrancador, cableado o carga hidráulica.",
+            "#FF8C00",
+        )
+    return (
+        "Balanceado",
+        "Voltaje (<=1%) y corriente (<=3%) dentro de rangos normales.",
+        "#00FF00",
+    )
+
+
+def _clasificar_tendencia_30d(di_actual: float, di_hace_30d):
+    if di_hace_30d is None or pd.isna(di_hace_30d):
+        return "Sin histórico 30d", "#9E9E9E"
+
+    actual_v = float(di_actual)
+    prev_v = float(di_hace_30d)
+    delta = actual_v - prev_v
+
+    if actual_v > 5.0 and prev_v > 5.0 and abs(delta) <= 2.5:
+        return "Anomalía persistente", "#FF8C00"
+    if prev_v <= 5.0 and actual_v > 5.0 and delta >= 2.5:
+        return "Deterioro reciente", "#FF4C4C"
+    if delta >= 1.5:
+        return "Empeorando", "#FF0000"
+    if abs(delta) <= 1.5:
+        return "Estable", "#00FF00"
+    return "Estable", "#00E5FF"
+
+
+def _fase_mayor_desviacion(
+    v1: float,
+    v2: float,
+    v3: float,
+    prom: float,
+    etiquetas=("L1", "L2", "L3"),
+    sin_decimales: bool = False,
+) -> str:
+    e1, e2, e3 = etiquetas
+    desv = {
+        e1: abs(v1 - prom),
+        e2: abs(v2 - prom),
+        e3: abs(v3 - prom),
+    }
+    fase_max = max(desv, key=desv.get)
+    vals = {e1: v1, e2: v2, e3: v3}
+    sentido = "arriba" if vals[fase_max] >= prom else "abajo"
+    if sin_decimales:
+        return f"{fase_max} ({int(round(vals[fase_max]))} V, {sentido})"
+    return f"{fase_max} ({vals[fase_max]:.2f} A, {sentido})"
+
+
+def _detectar_bajones_cfe(df_hist: pd.DataFrame, caida_min_pct: float = 15.0) -> dict:
+    resultado = {
+        "total_bajones": 0,
+        "min_voltaje_v": 0,
+        "max_caida_pct": 0.0,
+        "fechas_resumen": [],
+        "hay_cero_v": False,
+    }
+    if df_hist is None or df_hist.empty:
+        return resultado
+
+    cols_v = [c for c in ("V_L1 (V)", "V_L2 (V)", "V_L3 (V)") if c in df_hist.columns]
+    if not cols_v:
+        return resultado
+
+    v_mat = df_hist[cols_v].apply(pd.to_numeric, errors="coerce")
+    v_min_fase = v_mat.min(axis=1)
+    v_prom_serie = pd.to_numeric(df_hist.get("V_prom (V)"), errors="coerce")
+
+    validos = v_prom_serie[v_prom_serie > 50]
+    if validos.empty:
+        validos = v_min_fase[v_min_fase > 50]
+    if validos.empty:
+        return resultado
+
+    v_base = float(validos.median())
+    if v_base <= 0:
+        return resultado
+
+    umbral_v = v_base * (1.0 - (float(caida_min_pct) / 100.0))
+    es_bajon = (v_min_fase < umbral_v) & (v_min_fase >= 0)
+
+    eventos = []
+    en_evento = False
+    inicio_idx = None
+    min_v_evento = None
+
+    for idx_row, flag in enumerate(es_bajon.tolist()):
+        val_v = v_min_fase.iloc[idx_row]
+        if pd.isna(val_v):
+            val_v = v_base
+        if flag and not en_evento:
+            en_evento = True
+            inicio_idx = idx_row
+            min_v_evento = float(val_v)
+        elif flag and en_evento:
+            min_v_evento = min(min_v_evento, float(val_v))
+        elif not flag and en_evento:
+            en_evento = False
+            fin_idx = idx_row - 1
+            f_ini = df_hist["fecha"].iloc[inicio_idx]
+            f_fin = df_hist["fecha"].iloc[fin_idx]
+            caida_pct = max(0.0, ((v_base - min_v_evento) / v_base) * 100.0)
+            eventos.append({
+                "inicio": f_ini,
+                "fin": f_fin,
+                "min_v": int(round(min_v_evento)),
+                "caida_pct": round(caida_pct, 2),
+            })
+            inicio_idx = None
+            min_v_evento = None
+
+    if en_evento and inicio_idx is not None:
+        fin_idx = len(df_hist) - 1
+        f_ini = df_hist["fecha"].iloc[inicio_idx]
+        f_fin = df_hist["fecha"].iloc[fin_idx]
+        caida_pct = max(0.0, ((v_base - min_v_evento) / v_base) * 100.0)
+        eventos.append({
+            "inicio": f_ini,
+            "fin": f_fin,
+            "min_v": int(round(min_v_evento)),
+            "caida_pct": round(caida_pct, 2),
+        })
+
+    if not eventos:
+        return resultado
+
+    fechas_txt = []
+    for ev in eventos[-8:]:
+        fi = ev["inicio"].strftime("%d/%m/%Y %H:%M") if pd.notnull(ev["inicio"]) else "N/A"
+        ff = ev["fin"].strftime("%d/%m/%Y %H:%M") if pd.notnull(ev["fin"]) else "N/A"
+        rango_f = fi if fi == ff else f"{fi} a {ff}"
+        fechas_txt.append(f"{rango_f} (mín. {ev['min_v']} V, -{ev['caida_pct']:.1f}%)")
+
+    min_v_all = min(e["min_v"] for e in eventos)
+    resultado["total_bajones"] = len(eventos)
+    resultado["min_voltaje_v"] = min_v_all
+    resultado["max_caida_pct"] = max(e["caida_pct"] for e in eventos)
+    resultado["fechas_resumen"] = fechas_txt
+    resultado["hay_cero_v"] = min_v_all <= 0
+    return resultado
+
+
+def _extraer_eventos_suministro_detalle(df_hist: pd.DataFrame, bajones_info: dict, umbral_bajon_pct: float) -> list[dict]:
+    eventos = []
+    if df_hist is not None and not df_hist.empty:
+        cols_v = [c for c in ("V_L1 (V)", "V_L2 (V)", "V_L3 (V)") if c in df_hist.columns]
+        if cols_v and "fecha" in df_hist.columns:
+            v_mat = df_hist[cols_v].apply(pd.to_numeric, errors="coerce")
+            v_min_fase = v_mat.min(axis=1)
+            v_prom_serie = pd.to_numeric(df_hist.get("V_prom (V)"), errors="coerce")
+            validos = v_prom_serie[v_prom_serie > 50]
+            if validos.empty:
+                validos = v_min_fase[v_min_fase > 50]
+            if not validos.empty:
+                v_base = float(validos.median())
+                if v_base > 0:
+                    umbral_v = v_base * (1.0 - (float(umbral_bajon_pct) / 100.0))
+                    es_bajon = (v_min_fase < umbral_v) & (v_min_fase >= 0)
+                    en_ev = False
+                    ini_i = None
+                    min_v = None
+                    for i_r, flag in enumerate(es_bajon.tolist()):
+                        val_v = float(v_min_fase.iloc[i_r]) if pd.notna(v_min_fase.iloc[i_r]) else v_base
+                        if flag and not en_ev:
+                            en_ev = True
+                            ini_i = i_r
+                            min_v = val_v
+                        elif flag and en_ev:
+                            min_v = min(min_v, val_v)
+                        elif not flag and en_ev:
+                            en_ev = False
+                            fin_i = i_r - 1
+                            caida = max(0.0, ((v_base - min_v) / v_base) * 100.0)
+                            eventos.append({
+                                "ini": pd.to_datetime(df_hist["fecha"].iloc[ini_i], errors="coerce"),
+                                "fin": pd.to_datetime(df_hist["fecha"].iloc[fin_i], errors="coerce"),
+                                "min_v": int(round(min_v)),
+                                "caida_pct": round(caida, 1),
+                            })
+                            ini_i = None
+                            min_v = None
+                    if en_ev and ini_i is not None:
+                        fin_i = len(df_hist) - 1
+                        caida = max(0.0, ((v_base - min_v) / v_base) * 100.0)
+                        eventos.append({
+                            "ini": pd.to_datetime(df_hist["fecha"].iloc[ini_i], errors="coerce"),
+                            "fin": pd.to_datetime(df_hist["fecha"].iloc[fin_i], errors="coerce"),
+                            "min_v": int(round(min_v)),
+                            "caida_pct": round(caida, 1),
+                        })
+
+    filas = []
+    for ev in eventos[-6:]:
+        f_ini = ev["ini"]
+        f_fin = ev["fin"]
+        if pd.notnull(f_ini) and pd.notnull(f_fin):
+            if f_ini.date() == f_fin.date():
+                h_ini = f_ini.strftime("%H:%M")
+                h_fin = (f_fin + pd.Timedelta(hours=1)).strftime("%H:%M")
+                periodo_str = f"{f_ini.strftime('%d/%m/%Y')} {h_ini} – {h_fin}" if h_ini != h_fin else f"{f_ini.strftime('%d/%m/%Y')} {h_ini}"
+            else:
+                periodo_str = f"{f_ini.strftime('%d/%m/%Y %H:%M')} – {f_fin.strftime('%d/%m/%Y %H:%M')}"
+        else:
+            periodo_str = "Registro histórico (30d)"
+
+        if ev["min_v"] <= 0:
+            comp_str = "Caída hasta 0 V (-100.0%)"
+        else:
+            comp_str = f"Mínimo {ev['min_v']} V (-{ev['caida_pct']:.1f}%)"
+
+        filas.append({
+            "periodo": periodo_str,
+            "comportamiento": comp_str,
+            "min_v": ev["min_v"],
+            "fecha_dt": f_ini if pd.notnull(f_ini) else pd.Timestamp.now(),
+        })
+
+    if not filas and bajones_info.get("fechas_resumen"):
+        for txt_ev in bajones_info["fechas_resumen"][-6:]:
+            m_v = re.search(r"mín\.\s*(\d+)\s*V", txt_ev)
+            m_c = re.search(r"-([\d.]+)%", txt_ev)
+            v_num = int(m_v.group(1)) if m_v else 0
+            c_num = float(m_c.group(1)) if m_c else (100.0 if v_num <= 0 else 0.0)
+            comp = "Caída hasta 0 V (-100.0%)" if v_num <= 0 else f"Mínimo {v_num} V (-{c_num:.1f}%)"
+            filas.append({
+                "periodo": txt_ev.split("(")[0].strip(),
+                "comportamiento": comp,
+                "min_v": v_num,
+                "fecha_dt": pd.Timestamp.now(),
+            })
+
+    return filas
+
+
+def _construir_datos_informe_miaa(
+    pozo_nombre: str,
+    info_p: dict,
+    df_hist_p: pd.DataFrame,
+    bajones_info: dict,
+    umbral_bajon_pct: float,
+) -> dict:
+    meses_es = {
+        1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio",
+        7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
+    }
+    ahora = datetime.now()
+    periodo_eval = f"Evaluación del comportamiento eléctrico – {meses_es.get(ahora.month, '')} {ahora.year}"
+    codigo_pozo_limpio = re.sub(r"[^A-Za-z0-9_-]", "", str(pozo_nombre).upper()) or "POZO"
+    folio_txt = f"Folio: IE-{ahora.strftime('%Y-%m%d')}-001"
+    fecha_txt = f"Fecha: {ahora.strftime('%d/%m/%Y')}"
+
+    di_val = float(info_p.get("D_I (%)") or 0.0)
+    tiene_dv = info_p.get("D_V (%)") is not None and pd.notna(info_p.get("D_V (%)"))
+    dv_val = float(info_p.get("D_V (%)")) if tiene_dv else 0.0
+
+    l1_val = float(info_p.get("I1 (A)") or 0.0)
+    l2_val = float(info_p.get("I2 (A)") or 0.0)
+    l3_val = float(info_p.get("I3 (A)") or 0.0)
+    iprom_val = float(info_p.get("I_prom (A)") or ((l1_val + l2_val + l3_val) / 3.0))
+
+    fases_i = {"L1": l1_val, "L2": l2_val, "L3": l3_val}
+    fase_max_i = max(fases_i, key=fases_i.get)
+    imax_val = fases_i[fase_max_i]
+
+    if di_val > 10.0 or dv_val > 5.0:
+        cond_adjetivo = "crítica"
+        estado_di_lbl = "Crítico"
+        color_di = "#DC2626"
+    elif di_val > 5.0 or dv_val > 2.0:
+        cond_adjetivo = "de anomalía"
+        estado_di_lbl = "Anomalía"
+        color_di = "#EA580C"
+    elif di_val > 3.0 or dv_val > 1.0:
+        cond_adjetivo = "de atención"
+        estado_di_lbl = "Atención"
+        color_di = "#CA8A04"
+    else:
+        cond_adjetivo = "normal"
+        estado_di_lbl = "Normal"
+        color_di = "#16A34A"
+
+    estado_dv_lbl = "Dentro de rango" if (not tiene_dv or dv_val <= 2.0) else "Fuera de rango"
+    color_dv = "#16A34A" if (not tiene_dv or dv_val <= 2.0) else "#DC2626"
+
+    eventos_detalle = _extraer_eventos_suministro_detalle(df_hist_p, bajones_info, umbral_bajon_pct)
+    n_eventos = max(int(bajones_info.get("total_bajones") or 0), len(eventos_detalle))
+
+    resumen_txt = (
+        f"Se identificó una condición {cond_adjetivo} en el Pozo {pozo_nombre}, derivada de un desbalance de corriente del "
+        f"{di_val:.2f} %, principalmente en la fase {fase_max_i}, con una corriente promedio de {iprom_val:.2f} A. Adicionalmente, "
+        f"se registraron {n_eventos} eventos de calidad del suministro eléctrico durante el periodo analizado."
+    )
+    alerta_txt = "Se recomienda una inspección electromecánica prioritaria para verificar conexiones, protecciones y estado del motor."
+
+    if eventos_detalle:
+        mins_v = [e["min_v"] for e in eventos_detalle]
+        min_v_lo = min(mins_v)
+        min_v_hi = max(mins_v)
+        rango_v_txt = f"{min_v_lo} V" if min_v_lo == min_v_hi else f"{min_v_lo}–{min_v_hi} V"
+        hallazgo_3_txt = (
+            f"{n_eventos} eventos de tensión con caídas hasta 0 V y mínimo de {rango_v_txt}."
+            if min_v_lo == 0
+            else f"{n_eventos} eventos de tensión con mínimo de {rango_v_txt}."
+        )
+    else:
+        hallazgo_3_txt = f"{n_eventos} eventos de tensión detectados en el periodo analizado."
+
+    dv_display_str = f"{dv_val:.2f} %" if tiene_dv else "N/A"
+    hallazgos_principales = [
+        f"Desbalance de corriente del {di_val:.2f} %, con mayor afectación en la fase {fase_max_i}.",
+        f"Desbalance de voltaje dentro de parámetros aceptables ({dv_display_str})." if tiene_dv else "Sin lectura activa de desbalance de voltaje en la medición actual.",
+        hallazgo_3_txt,
+    ]
+
+    tabla_parametros = [
+        ("Corriente Promedio General", f"{iprom_val:.2f} A"),
+        (f"Corriente Máxima ({fase_max_i})", f"{imax_val:.2f} A"),
+        ("Desbalance de Corriente", f"{di_val:.2f} %"),
+        ("Desbalance de Voltaje", dv_display_str),
+    ]
+
+    diagnostico_tecnico = (
+        f"Se confirma una anomalía significativa en la corriente eléctrica, con desbalance del {di_val:.2f} %, "
+        f"lo que indica una posible falla en el sistema eléctrico del pozo, principalmente en la fase {fase_max_i}."
+    )
+
+    acciones_prioritarias = [
+        "Inspeccionar conexiones, terminales y contactores.",
+        "Verificar el arrancador y las protecciones eléctricas.",
+        "Realizar pruebas de diagnóstico al motor.",
+        "Validar la calidad del suministro eléctrico y los eventos históricos.",
+        "Dar seguimiento al desequilibrio de corriente.",
+    ]
+
+    dv_concl_str = f"{dv_val:.2f} %" if tiene_dv else "0.00 %"
+    conclusion_ejecutiva = (
+        f"El Pozo {pozo_nombre} presenta una anomalía de desbalance de corriente ({di_val:.2f} %), frente a un "
+        f"desbalance de voltaje de {dv_concl_str} en la medición actual. Se recomienda realizar una inspección "
+        f"electromecánica prioritaria para identificar el origen de la anomalía y reducir el riesgo de "
+        f"interrupciones operativas y daños al equipo."
+    )
+
+    return {
+        "pozo_nombre": pozo_nombre,
+        "codigo_pozo": codigo_pozo_limpio,
+        "periodo_eval": periodo_eval,
+        "folio_txt": folio_txt,
+        "fecha_txt": fecha_txt,
+        "di_val": di_val,
+        "dv_val": dv_val,
+        "tiene_dv": tiene_dv,
+        "iprom_val": iprom_val,
+        "imax_val": imax_val,
+        "l1_val": l1_val,
+        "l2_val": l2_val,
+        "l3_val": l3_val,
+        "fase_max_i": fase_max_i,
+        "estado_di_lbl": estado_di_lbl,
+        "estado_dv_lbl": estado_dv_lbl,
+        "color_di": color_di,
+        "color_dv": color_dv,
+        "n_eventos": n_eventos,
+        "resumen_txt": resumen_txt,
+        "alerta_txt": alerta_txt,
+        "hallazgos_principales": hallazgos_principales,
+        "tabla_parametros": tabla_parametros,
+        "eventos_detalle": eventos_detalle,
+        "diagnostico_tecnico": diagnostico_tecnico,
+        "acciones_prioritarias": acciones_prioritarias,
+        "conclusion_ejecutiva": conclusion_ejecutiva,
+        "lema_pie": "Agua para hoy, bienestar para mañana",
+        "area_pie_1": "Área de Análisis y Monitoreo",
+        "area_pie_2": "Dirección de Operación",
+    }
 
 
 def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFrame) -> bytes:
