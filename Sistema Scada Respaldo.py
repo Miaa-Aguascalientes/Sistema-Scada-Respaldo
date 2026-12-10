@@ -6164,10 +6164,41 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+import requests
 import streamlit as st
 
 
 CLAVE_ENERGETICO = "Admin"
+URL_LOGO_MIAA_SVG = "https://raw.githubusercontent.com/Miaa-Aguascalientes/Logos/38504978c8f77a4dac38ad476f74dbdee6af2cad/LogoMIAA.svg"
+
+
+@st.cache_data(ttl=86400)
+def _cargar_logo_miaa_png_bytes() -> bytes | None:
+    try:
+        resp = requests.get(URL_LOGO_MIAA_SVG, timeout=8)
+        if resp.status_code != 200 or not resp.content:
+            return None
+        svg_bytes = resp.content
+
+        # 1) Intento con cairosvg
+        try:
+            import cairosvg
+            return cairosvg.svg2png(bytestring=svg_bytes, output_width=520)
+        except Exception:
+            pass
+
+        # 2) Intento con svglib + reportlab.graphics.renderPM
+        try:
+            from reportlab.graphics import renderPM
+            from svglib.svglib import svg2rlg
+            drawing = svg2rlg(io.BytesIO(svg_bytes))
+            if drawing is not None:
+                return renderPM.drawToString(drawing, fmt="PNG", dpi=220)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return None
 
 
 @st.dialog("🔐 Acceso a Análisis Energético")
@@ -6663,14 +6694,26 @@ def _construir_datos_informe_miaa(
     }
 
 
-def _dibujar_logo_miaa_mpl(ax, x_c: float, y_c: float, escala: float = 1.0):
+def _dibujar_logo_miaa_mpl(fig, ax, left: float, bottom: float, width: float, height: float, fallback_x: float, fallback_y: float, escala: float = 1.0):
+    logo_bytes = _cargar_logo_miaa_png_bytes()
+    if logo_bytes:
+        try:
+            from PIL import Image
+            img_pil = Image.open(io.BytesIO(logo_bytes)).convert("RGBA")
+            ax_logo = fig.add_axes([left, bottom, width, height])
+            ax_logo.set_axis_off()
+            ax_logo.imshow(img_pil)
+            return
+        except Exception:
+            pass
+
     r = 0.022 * escala
     gota = MplPolygon(
         [
-            (x_c, y_c + r * 1.45),
-            (x_c + r * 0.95, y_c - r * 0.25),
-            (x_c, y_c - r * 1.15),
-            (x_c - r * 0.95, y_c - r * 0.25),
+            (fallback_x, fallback_y + r * 1.45),
+            (fallback_x + r * 0.95, fallback_y - r * 0.25),
+            (fallback_x, fallback_y - r * 1.15),
+            (fallback_x - r * 0.95, fallback_y - r * 0.25),
         ],
         closed=True,
         facecolor="#1256A8",
@@ -6679,8 +6722,8 @@ def _dibujar_logo_miaa_mpl(ax, x_c: float, y_c: float, escala: float = 1.0):
     )
     ax.add_patch(gota)
     ax.text(
-        x_c + 0.022 * escala,
-        y_c + 0.002 * escala,
+        fallback_x + 0.022 * escala,
+        fallback_y + 0.002 * escala,
         "MIAA",
         transform=ax.transAxes,
         fontsize=15 * escala,
@@ -6690,8 +6733,8 @@ def _dibujar_logo_miaa_mpl(ax, x_c: float, y_c: float, escala: float = 1.0):
         ha="left",
     )
     ax.text(
-        x_c + 0.022 * escala,
-        y_c - 0.015 * escala,
+        fallback_x + 0.022 * escala,
+        fallback_y - 0.015 * escala,
         "Modelo Integral de\nAguas de Aguascalientes",
         transform=ax.transAxes,
         fontsize=6.6 * escala,
@@ -6703,7 +6746,6 @@ def _dibujar_logo_miaa_mpl(ax, x_c: float, y_c: float, escala: float = 1.0):
 
 
 def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFrame) -> bytes:
-    # Tamaño carta en pulgadas: 8.5 x 11.0
     fig = plt.figure(figsize=(8.5, 11.0), dpi=220)
     fig.patch.set_facecolor("#FFFFFF")
     ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
@@ -6718,7 +6760,7 @@ def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFram
     texto_gris = "#475569"
 
     if num_pag == 1:
-        _dibujar_logo_miaa_mpl(ax, 0.065, 0.942, escala=1.05)
+        _dibujar_logo_miaa_mpl(fig, ax, left=0.032, bottom=0.908, width=0.195, height=0.068, fallback_x=0.065, fallback_y=0.942, escala=1.05)
         ax.plot([0.235, 0.235], [0.912, 0.972], color=gris_borde, lw=1.2, transform=ax.transAxes)
         ax.text(0.25, 0.958, "INFORME EJECUTIVO", transform=ax.transAxes, fontsize=13.5, fontweight="bold", color=azul_osc, va="center")
         ax.text(0.25, 0.938, "DIAGNÓSTICO ELECTROMECÁNICO DE POZO", transform=ax.transAxes, fontsize=9.5, fontweight="bold", color=azul_med, va="center")
@@ -6853,7 +6895,7 @@ def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFram
 
     else:
         # --- PAGINA 2 ---
-        _dibujar_logo_miaa_mpl(ax, 0.065, 0.942, escala=1.05)
+        _dibujar_logo_miaa_mpl(fig, ax, left=0.032, bottom=0.908, width=0.195, height=0.068, fallback_x=0.065, fallback_y=0.942, escala=1.05)
         ax.text(0.965, 0.952, f"Informe Ejecutivo – Pozo {data_inf['pozo_nombre']}", transform=ax.transAxes, fontsize=13, fontweight="bold", color=azul_osc, va="center", ha="right")
         ax.text(0.965, 0.930, "Diagnóstico Electromecánico", transform=ax.transAxes, fontsize=9.5, color=texto_gris, va="center", ha="right")
         ax.plot([0.035, 0.965], [0.905, 0.905], color=azul_med, lw=1.8, transform=ax.transAxes)
@@ -6950,7 +6992,7 @@ def _render_pagina_miaa_mpl(num_pag: int, data_inf: dict, df_hist_p: pd.DataFram
         ax.plot([0.035, 0.965], [0.064, 0.064], color=gris_borde, lw=1.0, transform=ax.transAxes)
         ax.text(0.035, 0.048, data_inf["area_pie_1"], transform=ax.transAxes, fontsize=8.8, fontweight="bold", color=azul_osc, va="center")
         ax.text(0.035, 0.031, data_inf["area_pie_2"], transform=ax.transAxes, fontsize=8.2, color=texto_gris, va="center")
-        _dibujar_logo_miaa_mpl(ax, 0.78, 0.042, escala=0.72)
+        _dibujar_logo_miaa_mpl(fig, ax, left=0.735, bottom=0.018, width=0.135, height=0.042, fallback_x=0.78, fallback_y=0.042, escala=0.72)
         ax.text(0.965, 0.040, "Página 2 de 2", transform=ax.transAxes, fontsize=8.8, fontweight="bold", color=texto_gris, va="center", ha="right")
 
     img_buf = io.BytesIO()
@@ -7273,8 +7315,7 @@ def _render_hoja_miaa_ui(data_inf: dict, fig_barras: go.Figure, fig_p1: go.Figur
     col_l1, col_r1 = st.columns([1.15, 2.2])
     with col_l1:
         st.markdown(
-            '<div style="color:#0B3C78;font-weight:800;font-size:18px;line-height:1.1;">◇ MIAA</div>'
-            '<div style="color:#475569;font-size:10.5px;">Modelo Integral de Aguas de Aguascalientes</div>',
+            f'<img src="{URL_LOGO_MIAA_SVG}" style="height:44px;object-fit:contain;" alt="MIAA">',
             unsafe_allow_html=True,
         )
     with col_r1:
@@ -7342,8 +7383,7 @@ def _render_hoja_miaa_ui(data_inf: dict, fig_barras: go.Figure, fig_p1: go.Figur
     col_l2, col_r2 = st.columns([1.2, 2.0])
     with col_l2:
         st.markdown(
-            '<div style="color:#0B3C78;font-weight:800;font-size:18px;line-height:1.1;">◇ MIAA</div>'
-            '<div style="color:#475569;font-size:10.5px;">Modelo Integral de Aguas de Aguascalientes</div>',
+            f'<img src="{URL_LOGO_MIAA_SVG}" style="height:44px;object-fit:contain;" alt="MIAA">',
             unsafe_allow_html=True,
         )
     with col_r2:
@@ -7401,7 +7441,7 @@ def _render_hoja_miaa_ui(data_inf: dict, fig_barras: go.Figure, fig_p1: go.Figur
     st.markdown(
         f'<div class="miaa-footer-p2">'
         f'<div><div style="font-weight:700;color:#0B3C78;">{data_inf["area_pie_1"]}</div><div>{data_inf["area_pie_2"]}</div></div>'
-        f'<div style="text-align:center;">◇ <b>MIAA</b></div>'
+        f'<div style="text-align:center;"><img src="{URL_LOGO_MIAA_SVG}" style="height:28px;object-fit:contain;" alt="MIAA"></div>'
         f'<div style="font-weight:600;">Página 2 de 2</div>'
         f'</div>',
         unsafe_allow_html=True,
