@@ -6147,13 +6147,14 @@ elif tab_activa == "tanques":
 
     
 # ==============================================================================
-# PESTAÑA 4: ANALISIS ENERGETICO (MODAL CON CONTRASEÑA "Admin" AL DAR CLIC)
+# PESTAÑA 4: ANALISIS ENERGETICO COMPLETO (MODAL "Admin" + INFORME MIAA 2 PAGS)
 # ==============================================================================
 
 from datetime import datetime, timedelta
 import hmac
 import io
-import unicodedata
+import math
+import re
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -6423,314 +6424,1083 @@ def _detectar_bajones_cfe(df_hist: pd.DataFrame, caida_min_pct: float = 15.0) ->
     return resultado
 
 
-def _construir_secciones_informe(pozo_nombre: str, info_p: dict, bajones_info: dict, umbral_bajon_pct: float) -> dict:
+def _extraer_eventos_suministro_detalle(df_hist: pd.DataFrame, bajones_info: dict, umbral_bajon_pct: float) -> list[dict]:
+    eventos = []
+    if df_hist is not None and not df_hist.empty:
+        cols_v = [c for c in ("V_L1 (V)", "V_L2 (V)", "V_L3 (V)") if c in df_hist.columns]
+        if cols_v and "fecha" in df_hist.columns:
+            v_mat = df_hist[cols_v].apply(pd.to_numeric, errors="coerce")
+            v_min_fase = v_mat.min(axis=1)
+            v_prom_serie = pd.to_numeric(df_hist.get("V_prom (V)"), errors="coerce")
+            validos = v_prom_serie[v_prom_serie > 50]
+            if validos.empty:
+                validos = v_min_fase[v_min_fase > 50]
+            if not validos.empty:
+                v_base = float(validos.median())
+                if v_base > 0:
+                    umbral_v = v_base * (1.0 - (float(umbral_bajon_pct) / 100.0))
+                    es_bajon = (v_min_fase < umbral_v) & (v_min_fase >= 0)
+                    en_ev = False
+                    ini_i = None
+                    min_v = None
+                    for i_r, flag in enumerate(es_bajon.tolist()):
+                        val_v = float(v_min_fase.iloc[i_r]) if pd.notna(v_min_fase.iloc[i_r]) else v_base
+                        if flag and not en_ev:
+                            en_ev = True
+                            ini_i = i_r
+                            min_v = val_v
+                        elif flag and en_ev:
+                            min_v = min(min_v, val_v)
+                        elif not flag and en_ev:
+                            en_ev = False
+                            fin_i = i_r - 1
+                            caida = max(0.0, ((v_base - min_v) / v_base) * 100.0)
+                            eventos.append({
+                                "ini": pd.to_datetime(df_hist["fecha"].iloc[ini_i], errors="coerce"),
+                                "fin": pd.to_datetime(df_hist["fecha"].iloc[fin_i], errors="coerce"),
+                                "min_v": int(round(min_v)),
+                                "caida_pct": round(caida, 1),
+                            })
+                            ini_i = None
+                            min_v = None
+                    if en_ev and ini_i is not None:
+                        fin_i = len(df_hist) - 1
+                        caida = max(0.0, ((v_base - min_v) / v_base) * 100.0)
+                        eventos.append({
+                            "ini": pd.to_datetime(df_hist["fecha"].iloc[ini_i], errors="coerce"),
+                            "fin": pd.to_datetime(df_hist["fecha"].iloc[fin_i], errors="coerce"),
+                            "min_v": int(round(min_v)),
+                            "caida_pct": round(caida, 1),
+                        })
+
+    filas = []
+    for ev in eventos[-6:]:
+        f_ini = ev["ini"]
+        f_fin = ev["fin"]
+        if pd.notnull(f_ini) and pd.notnull(f_fin):
+            if f_ini.date() == f_fin.date():
+                h_ini = f_ini.strftime("%H:%M")
+                h_fin = (f_fin + pd.Timedelta(hours=1)).strftime("%H:%M")
+                periodo_str = f"{f_ini.strftime('%d/%m/%Y')} {h_ini} – {h_fin}" if h_ini != h_fin else f"{f_ini.strftime('%d/%m/%Y')} {h_ini}"
+            else:
+                periodo_str = f"{f_ini.strftime('%d/%m/%Y %H:%M')} – {f_fin.strftime('%d/%m/%Y %H:%M')}"
+        else:
+            periodo_str = "Registro histórico (30d)"
+
+        if ev["min_v"] <= 0:
+            comp_str = "Caída hasta 0 V (-100.0%)"
+        else:
+            comp_str = f"Mínimo {ev['min_v']} V (-{ev['caida_pct']:.1f}%)"
+
+        filas.append({
+            "periodo": periodo_str,
+            "comportamiento": comp_str,
+            "min_v": ev["min_v"],
+            "fecha_dt": f_ini if pd.notnull(f_ini) else pd.Timestamp.now(),
+        })
+
+    if not filas and bajones_info.get("fechas_resumen"):
+        for txt_ev in bajones_info["fechas_resumen"][-6:]:
+            m_v = re.search(r"mín\.\s*(\d+)\s*V", txt_ev)
+            m_c = re.search(r"-([\d.]+)%", txt_ev)
+            v_num = int(m_v.group(1)) if m_v else 0
+            c_num = float(m_c.group(1)) if m_c else (100.0 if v_num <= 0 else 0.0)
+            comp = "Caída hasta 0 V (-100.0%)" if v_num <= 0 else f"Mínimo {v_num} V (-{c_num:.1f}%)"
+            filas.append({
+                "periodo": txt_ev.split("(")[0].strip(),
+                "comportamiento": comp,
+                "min_v": v_num,
+                "fecha_dt": pd.Timestamp.now(),
+            })
+
+    return filas
+
+
+def _construir_datos_informe_miaa(
+    pozo_nombre: str,
+    info_p: dict,
+    df_hist_p: pd.DataFrame,
+    bajones_info: dict,
+    umbral_bajon_pct: float,
+) -> dict:
     meses_es = {
         1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio",
         7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
     }
     ahora = datetime.now()
-    periodo_txt = f"Evaluación de comportamiento eléctrico · Periodo de 30 días · {meses_es.get(ahora.month, '')} {ahora.year}"
+    periodo_eval = f"Evaluación del comportamiento eléctrico – {meses_es.get(ahora.month, '')} {ahora.year}"
+    codigo_pozo_limpio = re.sub(r"[^A-Za-z0-9_-]", "", str(pozo_nombre).upper()) or "POZO"
+    folio_txt = f"Folio: IE-{ahora.strftime('%Y-%m%d')}-001"
+    fecha_txt = f"Fecha: {ahora.strftime('%d/%m/%Y')}"
 
-    di_val = float(info_p["D_I (%)"])
-    dv_val = float(info_p["D_V (%)"]) if info_p["D_V (%)"] is not None else 0.0
-    tiene_dv = info_p["D_V (%)"] is not None
-    iprom_val = float(info_p["I_prom (A)"])
-    vprom_int = int(round(float(info_p["V_prom (V)"]))) if info_p["V_prom (V)"] is not None else 0
+    di_val = float(info_p.get("D_I (%)") or 0.0)
+    tiene_dv = info_p.get("D_V (%)") is not None and pd.notna(info_p.get("D_V (%)"))
+    dv_val = float(info_p.get("D_V (%)")) if tiene_dv else 0.0
+
+    l1_val = float(info_p.get("I1 (A)") or 0.0)
+    l2_val = float(info_p.get("I2 (A)") or 0.0)
+    l3_val = float(info_p.get("I3 (A)") or 0.0)
+    iprom_val = float(info_p.get("I_prom (A)") or ((l1_val + l2_val + l3_val) / 3.0))
+
+    fases_i = {"L1": l1_val, "L2": l2_val, "L3": l3_val}
+    fase_max_i = max(fases_i, key=fases_i.get)
+    imax_val = fases_i[fase_max_i]
 
     if di_val > 10.0 or dv_val > 5.0:
-        condicion_badge = "CONDICIÓN CRÍTICA"
-        condicion_color = "#FF4C4C"
+        cond_adjetivo = "crítica"
+        estado_di_lbl = "Crítico"
+        color_di = "#D92626"
     elif di_val > 5.0 or dv_val > 2.0:
-        condicion_badge = "CONDICIÓN DE ANOMALÍA"
-        condicion_color = "#FF8C00"
+        cond_adjetivo = "de anomalía"
+        estado_di_lbl = "Anomalía"
+        color_di = "#E66C00"
     elif di_val > 3.0 or dv_val > 1.0:
-        condicion_badge = "CONDICIÓN DE ATENCIÓN"
-        condicion_color = "#FFD700"
+        cond_adjetivo = "de atención"
+        estado_di_lbl = "Atención"
+        color_di = "#C99A00"
     else:
-        condicion_badge = "CONDICIÓN NORMAL"
-        condicion_color = "#00FF00"
+        cond_adjetivo = "normal"
+        estado_di_lbl = "Normal"
+        color_di = "#15803D"
 
-    corrientes_fases = {
-        "L1": float(info_p["I1 (A)"]),
-        "L2": float(info_p["I2 (A)"]),
-        "L3": float(info_p["I3 (A)"]),
-    }
-    fase_max_i = max(corrientes_fases, key=corrientes_fases.get)
-    val_max_i = corrientes_fases[fase_max_i]
+    estado_dv_lbl = "Dentro de rango" if (not tiene_dv or dv_val <= 2.0) else "Fuera de rango"
+    color_dv = "#15803D" if (not tiene_dv or dv_val <= 2.0) else "#D92626"
 
-    if tiene_dv and dv_val <= 1.0:
-        txt_volt_hallazgo = "El equilibrio del voltaje no explica por sí solo esta condición."
-    elif tiene_dv and dv_val > 1.0:
-        txt_volt_hallazgo = f"Se observa además desbalance de voltaje de {dv_val:.2f} %, por lo que debe evaluarse tanto el suministro como el equipo."
+    eventos_detalle = _extraer_eventos_suministro_detalle(df_hist_p, bajones_info, umbral_bajon_pct)
+    n_eventos = max(int(bajones_info.get("total_bajones") or 0), len(eventos_detalle))
+
+    resumen_txt = (
+        f"Se identificó una condición {cond_adjetivo} en el Pozo {pozo_nombre}, derivada de un desbalance de corriente del "
+        f"{di_val:.2f} %, principalmente en la fase {fase_max_i}, con una corriente promedio de {iprom_val:.2f} A. Adicionalmente, "
+        f"se registraron {n_eventos} eventos de calidad del suministro eléctrico durante el periodo analizado."
+    )
+    alerta_txt = "Se recomienda una inspección electromecánica prioritaria para verificar conexiones, protecciones y estado del motor."
+
+    if eventos_detalle:
+        mins_v = [e["min_v"] for e in eventos_detalle]
+        min_v_lo = min(mins_v)
+        min_v_hi = max(mins_v)
+        rango_v_txt = f"{min_v_lo} V" if min_v_lo == min_v_hi else f"{min_v_lo}–{min_v_hi} V"
+        hallazgo_3_txt = (
+            f"{n_eventos} eventos de tensión con caídas hasta 0 V y mínimo de {rango_v_txt}."
+            if min_v_lo == 0
+            else f"{n_eventos} eventos de tensión con mínimo de {rango_v_txt}."
+        )
     else:
-        txt_volt_hallazgo = "No se cuenta con lectura activa de voltaje para contrastar la asimetría de corriente."
+        hallazgo_3_txt = f"{n_eventos} eventos de tensión detectados en el periodo analizado."
 
-    hallazgo_diag = (
-        f"La fase {fase_max_i} presenta el mayor consumo de corriente ({val_max_i:.2f} A), "
-        f"con una desviación respecto al promedio de {iprom_val:.2f} A. {txt_volt_hallazgo}"
+    dv_display_str = f"{dv_val:.2f} %" if tiene_dv else "N/A"
+    hallazgos_principales = [
+        f"Desbalance de corriente del {di_val:.2f} %, con mayor afectación en la fase {fase_max_i}.",
+        f"Desbalance de voltaje dentro de parámetros aceptables ({dv_display_str})." if tiene_dv else "Sin lectura activa de desbalance de voltaje en la medición actual.",
+        hallazgo_3_txt,
+    ]
+
+    tabla_parametros = [
+        ("Corriente Promedio General", f"{iprom_val:.2f} A"),
+        (f"Corriente Máxima ({fase_max_i})", f"{imax_val:.2f} A"),
+        ("Desbalance de Corriente", f"{di_val:.2f} %"),
+        ("Desbalance de Voltaje", dv_display_str),
+    ]
+
+    diagnostico_tecnico = (
+        f"Se confirma una anomalía significativa en la corriente eléctrica, con desbalance del {di_val:.2f} %, "
+        f"lo que indica una posible falla en el sistema eléctrico del pozo, principalmente en la fase {fase_max_i}."
     )
 
-    n_baj = int(bajones_info.get("total_bajones", 0))
-    min_vb = int(bajones_info.get("min_voltaje_v", 0))
-    if n_baj > 0:
-        extra_0v = " con registros de hasta 0 V" if bajones_info.get("hay_cero_v") else f" con mínimo de {min_vb} V"
-        calidad_txt = (
-            f"Se identificaron {n_baj} evento(s) con caída de tensión (>= {float(umbral_bajon_pct):.0f} %) "
-            f"durante el periodo analizado{extra_0v}. Se requiere validar si corresponden a interrupciones reales o pérdidas de medición."
-        )
-    else:
-        calidad_txt = (
-            f"No se identificaron eventos de caída de tensión por encima del umbral configurado "
-            f"({float(umbral_bajon_pct):.0f} %) durante el periodo analizado."
-        )
-
-    acciones = [
+    acciones_prioritarias = [
         "Inspeccionar conexiones, terminales y contactores.",
         "Verificar el arrancador y las protecciones eléctricas.",
         "Realizar pruebas de diagnóstico al motor.",
-        "Verificar la calidad del suministro eléctrico y los eventos históricos.",
-        "Dar seguimiento al desbalance de corriente.",
+        "Validar la calidad del suministro eléctrico y los eventos históricos.",
+        "Dar seguimiento al desequilibrio de corriente.",
     ]
 
-    dv_texto_concl = f"{dv_val:.2f} %" if tiene_dv else "N/A"
-    conclusion_txt = (
-        f"El pozo {pozo_nombre} presenta una anomalía de desbalance de corriente ({di_val:.2f} %), "
-        f"frente a un desbalance de voltaje de {dv_texto_concl} en la medición actual. "
-        f"Se recomienda realizar una inspección electromecánica prioritaria para identificar el origen de la anomalía "
-        f"y reducir el riesgo de interrupciones operativas y daños al equipo."
+    dv_concl_str = f"{dv_val:.2f} %" if tiene_dv else "0.00 %"
+    conclusion_ejecutiva = (
+        f"El Pozo {pozo_nombre} presenta una anomalía de desbalance de corriente ({di_val:.2f} %), frente a un "
+        f"desbalance de voltaje de {dv_concl_str} en la medición actual. Se recomienda realizar una inspección "
+        f"electromecánica prioritaria para identificar el origen de la anomalía y reducir el riesgo de "
+        f"interrupciones operativas y daños al equipo."
     )
 
     return {
-        "periodo_txt": periodo_txt,
-        "condicion_badge": condicion_badge,
-        "condicion_color": condicion_color,
-        "di_str": f"{di_val:.2f}%",
-        "dv_str": f"{dv_val:.2f}%" if tiene_dv else "N/A",
-        "iprom_str": f"{iprom_val:.2f} A",
-        "vprom_str": f"{vprom_int} V" if tiene_dv else "N/A",
-        "l1_val": corrientes_fases["L1"],
-        "l2_val": corrientes_fases["L2"],
-        "l3_val": corrientes_fases["L3"],
+        "pozo_nombre": pozo_nombre,
+        "codigo_pozo": codigo_pozo_limpio,
+        "periodo_eval": periodo_eval,
+        "folio_txt": folio_txt,
+        "fecha_txt": fecha_txt,
+        "di_val": di_val,
+        "dv_val": dv_val,
+        "tiene_dv": tiene_dv,
+        "iprom_val": iprom_val,
+        "imax_val": imax_val,
+        "l1_val": l1_val,
+        "l2_val": l2_val,
+        "l3_val": l3_val,
         "fase_max_i": fase_max_i,
-        "hallazgo_diag": hallazgo_diag,
-        "n_baj": n_baj,
-        "calidad_txt": calidad_txt,
-        "acciones": acciones,
-        "conclusion_txt": conclusion_txt,
-        "fuente_txt": "Fuente: Sistema SCADA Elutions Control Maestro · Registros históricos de variables eléctricas.",
+        "estado_di_lbl": estado_di_lbl,
+        "estado_dv_lbl": estado_dv_lbl,
+        "color_di": color_di,
+        "color_dv": color_dv,
+        "n_eventos": n_eventos,
+        "resumen_txt": resumen_txt,
+        "alerta_txt": alerta_txt,
+        "hallazgos_principales": hallazgos_principales,
+        "tabla_parametros": tabla_parametros,
+        "eventos_detalle": eventos_detalle,
+        "diagnostico_tecnico": diagnostico_tecnico,
+        "acciones_prioritarias": acciones_prioritarias,
+        "conclusion_ejecutiva": conclusion_ejecutiva,
+        "lema_pie": "Agua para hoy, bienestar para mañana",
+        "area_pie_1": "Área de Análisis y Monitoreo",
+        "area_pie_2": "Dirección de Operación",
     }
 
 
-def _limpiar_ascii_pdf(texto: str) -> str:
-    txt = unicodedata.normalize("NFKD", str(texto or ""))
-    txt = txt.encode("ascii", "ignore").decode("ascii")
-    return txt.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+def _figuras_informe_miaa_plotly(data_inf: dict, df_hist_p: pd.DataFrame):
+    l1, l2, l3 = data_inf["l1_val"], data_inf["l2_val"], data_inf["l3_val"]
+    top_i = max(150.0, math.ceil(max(l1, l2, l3, 1.0) * 1.15 / 25.0) * 25.0)
+    colores_fases = [
+        "#EA580C" if data_inf["fase_max_i"] == f else "#2563EB"
+        for f in ("L1", "L2", "L3")
+    ]
+    fig_barras = go.Figure(
+        go.Bar(
+            x=["L1", "L2", "L3"],
+            y=[round(l1, 2), round(l2, 2), round(l3, 2)],
+            text=[f"{l1:.2f}", f"{l2:.2f}", f"{l3:.2f}"],
+            textposition="outside",
+            marker=dict(color=colores_fases),
+        )
+    )
+    fig_barras.update_layout(
+        title=dict(text="Corrientes por Fase", x=0.5, font=dict(size=13, color="#0F172A")),
+        yaxis=dict(title="Corriente (A)", range=[0, top_i], gridcolor="#E2E8F0", tickfont=dict(color="#334155", size=10)),
+        xaxis=dict(tickfont=dict(color="#0F172A", size=11, family="Arial Black")),
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        font=dict(color="#0F172A"),
+        margin=dict(l=48, r=16, t=42, b=28),
+        height=230,
+        showlegend=False,
+    )
+
+    fig_p1 = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=False,
+        vertical_spacing=0.22,
+        specs=[[{"secondary_y": True}], [{"secondary_y": True}]],
+        subplot_titles=("Corrientes y Tensiones", "Calidad del Suministro Eléctrico"),
+    )
+
+    if df_hist_p is not None and not df_hist_p.empty and "fecha" in df_hist_p.columns:
+        fechas = pd.to_datetime(df_hist_p["fecha"], errors="coerce")
+        c1 = pd.to_numeric(df_hist_p.get("L1 (A)"), errors="coerce")
+        c2 = pd.to_numeric(df_hist_p.get("L2 (A)"), errors="coerce")
+        c3 = pd.to_numeric(df_hist_p.get("L3 (A)"), errors="coerce")
+        cols_v = [c for c in ("V_L1 (V)", "V_L2 (V)", "V_L3 (V)") if c in df_hist_p.columns]
+        v_min_s = df_hist_p[cols_v].apply(pd.to_numeric, errors="coerce").min(axis=1) if cols_v else pd.Series([220.0] * len(df_hist_p))
+
+        fig_p1.add_trace(
+            go.Scatter(x=fechas, y=c1, name="Corriente L1", mode="lines+markers", marker=dict(size=4), line=dict(color="#2563EB", width=1.6)),
+            row=1, col=1, secondary_y=False,
+        )
+        fig_p1.add_trace(
+            go.Scatter(x=fechas, y=c2, name="Corriente L2", mode="lines+markers", marker=dict(size=4), line=dict(color="#EA580C", width=1.6)),
+            row=1, col=1, secondary_y=False,
+        )
+        fig_p1.add_trace(
+            go.Scatter(x=fechas, y=c3, name="Corriente L3", mode="lines+markers", marker=dict(size=4), line=dict(color="#16A34A", width=1.6)),
+            row=1, col=1, secondary_y=False,
+        )
+        fig_p1.add_trace(
+            go.Scatter(x=fechas, y=v_min_s, name="Voltaje (V)", mode="lines", line=dict(color="#0EA5E9", width=1.2, dash="dot")),
+            row=1, col=1, secondary_y=True,
+        )
+
+        df_ev_dia = pd.DataFrame({
+            "dia": fechas.dt.floor("1D"),
+            "vmin": v_min_s,
+        }).dropna(subset=["dia"])
+        if not df_ev_dia.empty:
+            grp_d = df_ev_dia.groupby("dia", as_index=False).agg(vmin_d=("vmin", "min"))
+            med_v = float(grp_d["vmin_d"][grp_d["vmin_d"] > 50].median()) if (grp_d["vmin_d"] > 50).any() else 220.0
+            grp_d["es_ev"] = (grp_d["vmin_d"] < med_v * 0.85).astype(int)
+            grp_d["ev_acum"] = grp_d["es_ev"].cumsum()
+            fig_p1.add_trace(
+                go.Bar(x=grp_d["dia"], y=grp_d["vmin_d"], name="Voltaje Mínimo", marker=dict(color="#2563EB")),
+                row=2, col=1, secondary_y=False,
+            )
+            fig_p1.add_trace(
+                go.Scatter(x=grp_d["dia"], y=grp_d["ev_acum"], name="Eventos", mode="lines+markers", marker=dict(size=4), line=dict(color="#F97316", width=1.6)),
+                row=2, col=1, secondary_y=True,
+            )
+            fig_p1.update_yaxes(
+                title_text="Eventos",
+                range=[0, max(5, int(grp_d["ev_acum"].max()) + 1)],
+                tickfont=dict(size=9, color="#334155"),
+                row=2, col=1, secondary_y=True,
+            )
+
+    fig_p1.update_yaxes(title_text="Corriente (A)", range=[0, top_i], tickfont=dict(size=9, color="#334155"), row=1, col=1, secondary_y=False)
+    fig_p1.update_yaxes(title_text="Voltaje (V)", range=[150, 250], tickfont=dict(size=9, color="#334155"), row=1, col=1, secondary_y=True)
+    fig_p1.update_yaxes(title_text="Voltaje (V)", range=[0, 240], tickfont=dict(size=9, color="#334155"), row=2, col=1, secondary_y=False)
+    fig_p1.update_xaxes(tickfont=dict(size=9, color="#475569"))
+
+    fig_p1.update_layout(
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        font=dict(color="#0F172A", size=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.08, xanchor="center", x=0.5, font=dict(size=9)),
+        margin=dict(l=46, r=46, t=58, b=24),
+        height=390,
+    )
+    return fig_barras, fig_p1
 
 
-def _exportar_grafico_png_bytes(fig_obj) -> bytes:
-    if fig_obj is None:
-        return b""
+def _generar_pdf_miaa_dos_paginas(data_inf: dict, df_hist_p: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
     try:
-        img_bytes = fig_obj.to_image(format="png", width=1100, height=1050, scale=1.5)
-        return img_bytes if isinstance(img_bytes, (bytes, bytearray)) else b""
-    except Exception:
-        return b""
-
-
-def _generar_pdf_informe_ejecutivo(
-    pozo_nombre: str,
-    info_p: dict,
-    sec: dict,
-    bajones_info: dict,
-    grafico_png_bytes: bytes = b"",
-) -> bytes:
-    fecha_emision = datetime.now().strftime("%d/%m/%Y %H:%M")
-
-    try:
-        from reportlab.graphics.shapes import Drawing, Rect, String
+        from reportlab.graphics import renderPDF
+        from reportlab.graphics.charts.barcharts import VerticalBarChart
+        from reportlab.graphics.charts.linecharts import HorizontalLineChart
+        from reportlab.graphics.shapes import Drawing, Polygon, Rect, String
         from reportlab.lib import colors
         from reportlab.lib.pagesizes import letter
         from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-        from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+        from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-        buf = io.BytesIO()
+        W, H = letter
+        azul_osc = colors.HexColor("#0B3C78")
+        azul_med = colors.HexColor("#1256A8")
+        gris_borde = colors.HexColor("#CBD5E1")
+        gris_suave = colors.HexColor("#F8FAFC")
+        texto_osc = colors.HexColor("#0F172A")
+        texto_gris = colors.HexColor("#475569")
+        rojo_crit = colors.HexColor("#DC2626")
+        verde_ok = colors.HexColor("#16A34A")
+
+        def _logo_miaa_drawing(width=115, height=34):
+            d = Drawing(width, height)
+            cx, cy, r = 16, height * 0.54, 10
+            d.add(Polygon(
+                points=[cx, cy + r * 1.25, cx + r * 0.85, cy - r * 0.25, cx, cy - r * 0.95, cx - r * 0.85, cy - r * 0.25],
+                fillColor=azul_med,
+                strokeColor=None,
+            ))
+            d.add(String(cx + 15, cy + 2, "MIAA", fontName="Helvetica-Bold", fontSize=13, fillColor=azul_osc))
+            d.add(String(cx + 15, cy - 8, "Modelo Integral de", fontName="Helvetica", fontSize=6.2, fillColor=texto_gris))
+            d.add(String(cx + 15, cy - 15, "Aguas de Aguascalientes", fontName="Helvetica", fontSize=6.2, fillColor=texto_gris))
+            return d
+
+        def _dibujar_marco_pagina(canvas, num_pag: int, es_pag2: bool = False):
+            canvas.saveState()
+            if not es_pag2:
+                logo = _logo_miaa_drawing(130, 42)
+                renderPDF.draw(logo, canvas, 28, H - 52)
+                canvas.setStrokeColor(gris_borde)
+                canvas.setLineWidth(1)
+                canvas.line(162, H - 52, 162, H - 18)
+                canvas.setFont("Helvetica-Bold", 11.5)
+                canvas.setFillColor(azul_osc)
+                canvas.drawString(172, H - 27, "INFORME EJECUTIVO")
+                canvas.setFont("Helvetica-Bold", 8.5)
+                canvas.setFillColor(azul_med)
+                canvas.drawString(172, H - 38, "DIAGNÓSTICO ELECTROMECÁNICO DE POZO")
+                canvas.setFont("Helvetica", 7.5)
+                canvas.setFillColor(texto_gris)
+                canvas.drawString(172, H - 48, "Sistema de Monitoreo y Análisis SCADA")
+
+                canvas.setFillColor(azul_osc)
+                canvas.rect(28, H - 98, W - 56, 38, fill=1, stroke=0)
+                canvas.setFillColor(colors.white)
+                canvas.setFont("Helvetica-Bold", 15)
+                canvas.drawString(38, H - 78, f"POZO {data_inf['pozo_nombre']}")
+                canvas.setFont("Helvetica", 8.5)
+                canvas.drawString(38, H - 91, data_inf["periodo_eval"])
+
+                canvas.setFont("Helvetica-Bold", 8)
+                canvas.drawRightString(W - 38, H - 76, data_inf["folio_txt"])
+                canvas.setFont("Helvetica", 8)
+                canvas.drawRightString(W - 38, H - 88, data_inf["fecha_txt"])
+            else:
+                logo = _logo_miaa_drawing(130, 40)
+                renderPDF.draw(logo, canvas, 28, H - 48)
+                canvas.setFont("Helvetica-Bold", 11)
+                canvas.setFillColor(azul_osc)
+                canvas.drawRightString(W - 28, H - 28, f"Informe Ejecutivo – Pozo {data_inf['pozo_nombre']}")
+                canvas.setFont("Helvetica", 9)
+                canvas.setFillColor(texto_gris)
+                canvas.drawRightString(W - 28, H - 41, "Diagnóstico Electromecánico")
+                canvas.setStrokeColor(azul_med)
+                canvas.setLineWidth(1.5)
+                canvas.line(28, H - 54, W - 28, H - 54)
+
+            canvas.setFillColor(azul_osc if not es_pag2 else gris_suave)
+            canvas.rect(28, 20, W - 56, 22, fill=1, stroke=0)
+            if es_pag2:
+                canvas.setStrokeColor(gris_borde)
+                canvas.setLineWidth(0.75)
+                canvas.line(28, 42, W - 28, 42)
+                canvas.setFont("Helvetica-Bold", 8)
+                canvas.setFillColor(azul_osc)
+                canvas.drawString(34, 33, data_inf["area_pie_1"])
+                canvas.setFont("Helvetica", 7.5)
+                canvas.setFillColor(texto_gris)
+                canvas.drawString(34, 24, data_inf["area_pie_2"])
+                logo_sm = _logo_miaa_drawing(95, 22)
+                renderPDF.draw(logo_sm, canvas, W - 126, 20)
+            else:
+                canvas.setFont("Helvetica-Bold", 8)
+                canvas.setFillColor(colors.white)
+                canvas.drawString(36, 28, data_inf["lema_pie"])
+
+            canvas.setFont("Helvetica", 7.5)
+            canvas.setFillColor(colors.white if not es_pag2 else texto_gris)
+            canvas.drawRightString(W - 36, 28, f"Página {num_pag} de 2")
+            canvas.restoreState()
+
         doc = SimpleDocTemplate(
             buf,
             pagesize=letter,
-            topMargin=28,
-            bottomMargin=28,
-            leftMargin=36,
-            rightMargin=36,
+            leftMargin=28,
+            rightMargin=28,
+            topMargin=106,
+            bottomMargin=50,
         )
         styles = getSampleStyleSheet()
+        st_body = ParagraphStyle("BodyMIAA", parent=styles["Normal"], fontSize=8.5, leading=11.5, textColor=texto_osc)
+        st_alert = ParagraphStyle("AlertMIAA", parent=styles["Normal"], fontSize=8.5, leading=11.5, fontName="Helvetica-Bold", textColor=rojo_crit)
+        st_bullet = ParagraphStyle("BulletMIAA", parent=styles["Normal"], fontSize=8.2, leading=11, textColor=texto_osc, leftIndent=8)
+        st_subh = ParagraphStyle("SubHMIAA", parent=styles["Normal"], fontSize=9.5, leading=12, fontName="Helvetica-Bold", textColor=azul_osc, spaceBefore=4, spaceAfter=3)
 
-        st_kicker = ParagraphStyle("Kicker", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#1D4ED8"), spaceAfter=1)
-        st_badge = ParagraphStyle("Badge", parent=styles["Normal"], fontSize=9, fontName="Helvetica-Bold", textColor=colors.HexColor("#DC2626"), spaceAfter=3)
-        st_title = ParagraphStyle("TitlePozo", parent=styles["Heading1"], fontSize=18, fontName="Helvetica-Bold", textColor=colors.HexColor("#0F172A"), spaceAfter=2)
-        st_sub = ParagraphStyle("SubPozo", parent=styles["Normal"], fontSize=8.5, textColor=colors.HexColor("#475569"), spaceAfter=10)
-        st_h2 = ParagraphStyle("SecH2", parent=styles["Heading2"], fontSize=10.5, fontName="Helvetica-Bold", textColor=colors.HexColor("#0F172A"), spaceBefore=10, spaceAfter=5)
-        st_prio = ParagraphStyle("PrioTitle", parent=styles["Normal"], fontSize=8.5, fontName="Helvetica-Bold", textColor=colors.HexColor("#DC2626"), spaceAfter=4)
-        st_body = ParagraphStyle("BodyExec", parent=styles["Normal"], fontSize=9, leading=13, textColor=colors.HexColor("#1E293B"), spaceAfter=5)
-        st_foot = ParagraphStyle("FootExec", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#64748B"), spaceBefore=10)
+        def _banner_seccion(titulo_sec: str, ancho: float = W - 56):
+            t = Table([[f"■  {titulo_sec}"]], colWidths=[ancho])
+            t.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), azul_med),
+                ("TEXTCOLOR", (0, 0), (-1, -1), colors.white),
+                ("FONTNAME", (0, 0), (-1, -1), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ]))
+            return t
 
-        story = [
-            Paragraph("MONITOREO ELECTROMECÁNICO", st_kicker),
-            Paragraph(sec["condicion_badge"], st_badge),
-            Paragraph(f"POZO {pozo_nombre}", st_title),
-            Paragraph(f"{sec['periodo_txt']} · Emitido: {fecha_emision}", st_sub),
-            Paragraph("1. RESUMEN DEL ESTADO OPERATIVO", st_h2),
-        ]
+        story = []
 
-        t_resumen = Table(
+        # --- PAGINA 1 ---
+        story.append(_banner_seccion("RESUMEN EJECUTIVO"))
+        story.append(Spacer(1, 5))
+        story.append(Paragraph(data_inf["resumen_txt"], st_body))
+        story.append(Spacer(1, 5))
+
+        t_alerta = Table([[Paragraph(f"⚠  {data_inf['alerta_txt']}", st_alert)]], colWidths=[W - 56])
+        t_alerta.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FEF2F2")),
+            ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#FCA5A5")),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ]))
+        story.append(t_alerta)
+        story.append(Spacer(1, 7))
+
+        story.append(_banner_seccion("INDICADORES CLAVE"))
+        story.append(Spacer(1, 5))
+
+        c_di_pdf = rojo_crit if data_inf["di_val"] > 10.0 else (colors.HexColor("#EA580C") if data_inf["di_val"] > 5.0 else verde_ok)
+        c_dv_pdf = verde_ok if data_inf["color_dv"] == "#15803D" else rojo_crit
+        dv_kpi_str = f"{data_inf['dv_val']:.2f} %" if data_inf["tiene_dv"] else "N/A"
+
+        t_kpi = Table(
             [
-                [sec["di_str"], sec["dv_str"]],
-                ["Desbalance de corriente", "Desbalance de voltaje"],
-                [sec["iprom_str"], sec["vprom_str"]],
-                ["Corriente promedio", "Voltaje promedio"],
+                ["Desbalance de Corriente", "Desbalance de Voltaje", "Corriente Promedio", "Eventos de Tensión"],
+                [
+                    Paragraph(f"<font size='13' color='{c_di_pdf.hexval()}'><b>{data_inf['di_val']:.2f} %</b></font>", st_body),
+                    Paragraph(f"<font size='13' color='{c_dv_pdf.hexval()}'><b>{dv_kpi_str}</b></font>", st_body),
+                    Paragraph(f"<font size='13' color='{azul_osc.hexval()}'><b>{data_inf['iprom_val']:.2f} A</b></font>", st_body),
+                    Paragraph(f"<font size='13' color='{rojo_crit.hexval()}'><b>{data_inf['n_eventos']}</b></font>", st_body),
+                ],
+                [
+                    Paragraph(f"<font size='7.5' color='{c_di_pdf.hexval()}'><b>{data_inf['estado_di_lbl']}</b></font>", st_body),
+                    Paragraph(f"<font size='7.5' color='{c_dv_pdf.hexval()}'><b>{data_inf['estado_dv_lbl']}</b></font>", st_body),
+                    Paragraph("<font size='7.5' color='#475569'>Promedio 3 fases</font>", st_body),
+                    Paragraph("<font size='7.5' color='#475569'>Registrados</font>", st_body),
+                ],
             ],
-            colWidths=[270, 270],
+            colWidths=[(W - 56) / 4.0] * 4,
         )
-        t_resumen.setStyle(
-            TableStyle([
-                ("FONTNAME", (0, 0), (0, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (0, 0), 16),
-                ("TEXTCOLOR", (0, 0), (0, 0), colors.HexColor("#DC2626")),
-                ("FONTNAME", (1, 0), (1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (1, 0), (1, 0), 16),
-                ("TEXTCOLOR", (1, 0), (1, 0), colors.HexColor("#16A34A")),
-                ("FONTSIZE", (0, 1), (1, 1), 8.5),
-                ("TEXTCOLOR", (0, 1), (1, 1), colors.HexColor("#475569")),
-                ("BOTTOMPADDING", (0, 1), (1, 1), 8),
-                ("FONTNAME", (0, 2), (1, 2), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 2), (1, 2), 15),
-                ("TEXTCOLOR", (0, 2), (1, 2), colors.HexColor("#0F172A")),
-                ("FONTSIZE", (0, 3), (1, 3), 8.5),
-                ("TEXTCOLOR", (0, 3), (1, 3), colors.HexColor("#475569")),
-                ("LINEBELOW", (0, 3), (1, 3), 0.75, colors.HexColor("#CBD5E1")),
-                ("BOTTOMPADDING", (0, 3), (1, 3), 8),
-                ("ALIGN", (0, 0), (1, 3), "LEFT"),
-            ])
-        )
-        story.append(t_resumen)
+        t_kpi.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), azul_med),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, 0), 7.5),
+            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("BACKGROUND", (0, 1), (-1, -1), gris_suave),
+            ("GRID", (0, 0), (-1, -1), 0.5, gris_borde),
+            ("TOPPADDING", (0, 0), (-1, 0), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 3),
+            ("TOPPADDING", (0, 1), (-1, 1), 4),
+            ("BOTTOMPADDING", (0, 2), (-1, 2), 4),
+        ]))
+        story.append(t_kpi)
+        story.append(Spacer(1, 7))
 
-        story.append(Paragraph("2. PRINCIPAL HALLAZGO", st_h2))
-        t_hdr_i = Table([["Distribución de corriente", "Amperes"]], colWidths=[270, 270])
-        t_hdr_i.setStyle(
-            TableStyle([
-                ("FONTNAME", (0, 0), (0, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (1, 0), 8.5),
-                ("TEXTCOLOR", (0, 0), (1, 0), colors.HexColor("#475569")),
-                ("ALIGN", (0, 0), (0, 0), "LEFT"),
-                ("ALIGN", (1, 0), (1, 0), "RIGHT"),
-                ("BOTTOMPADDING", (0, 0), (1, 0), 4),
-            ])
-        )
-        story.append(t_hdr_i)
-
-        max_bar = max(sec["l1_val"], sec["l2_val"], sec["l3_val"], 1.0)
-        for fase_lbl, val_a in (("L1", sec["l1_val"]), ("L2", sec["l2_val"]), ("L3", sec["l3_val"])):
-            es_crit = sec["fase_max_i"] == fase_lbl
-            bar_color = colors.HexColor("#DC2626") if es_crit else colors.HexColor("#16A34A")
-            pct = max(0.02, min(1.0, float(val_a) / max_bar))
-            d = Drawing(540, 22)
-            d.add(String(0, 12, fase_lbl, fontName="Helvetica-Bold", fontSize=9, fillColor=colors.HexColor("#0F172A")))
-            d.add(String(540, 12, f"{val_a:.2f} A", fontName="Helvetica-Bold", fontSize=9, fillColor=colors.HexColor("#0F172A"), textAnchor="end"))
-            d.add(Rect(0, 2, 540, 6, fillColor=colors.HexColor("#E2E8F0"), strokeColor=None, rx=3, ry=3))
-            d.add(Rect(0, 2, 540 * pct, 6, fillColor=bar_color, strokeColor=None, rx=3, ry=3))
-            story.append(d)
-
+        story.append(_banner_seccion("ANÁLISIS GRÁFICO"))
         story.append(Spacer(1, 4))
-        story.append(Paragraph(f"<b>Diagnóstico:</b> {sec['hallazgo_diag']}", st_body))
 
-        story.append(Paragraph("3. CALIDAD DEL SUMINISTRO ELÉCTRICO", st_h2))
-        story.append(Paragraph("<b>Eventos de caída de tensión</b>", st_body))
-        story.append(
-            Paragraph(
-                f"<font size='15' color='#0F172A'><b>{sec['n_baj']}</b></font>",
-                st_body,
-            )
+        d_g1 = Drawing(W - 56, 118)
+        d_g1.add(Rect(0, 0, W - 56, 118, fillColor=colors.white, strokeColor=gris_borde, strokeWidth=0.5))
+        d_g1.add(String((W - 56) / 2.0, 106, "Corrientes y Tensiones", fontName="Helvetica-Bold", fontSize=8.5, fillColor=texto_osc, textAnchor="middle"))
+        lc1 = HorizontalLineChart()
+        lc1.x = 36
+        lc1.y = 16
+        lc1.width = W - 108
+        lc1.height = 76
+        lc1.valueAxis.valueMin = 0
+        lc1.valueAxis.valueMax = max(150, math.ceil(max(data_inf["l1_val"], data_inf["l2_val"], data_inf["l3_val"], 1.0) * 1.15 / 25.0) * 25)
+        lc1.valueAxis.valueStep = lc1.valueAxis.valueMax / 3.0
+        lc1.valueAxis.labels.fontSize = 7
+        lc1.categoryAxis.labels.fontSize = 6.5
+
+        if df_hist_p is not None and not df_hist_p.empty:
+            sub_h = df_hist_p.tail(24)
+            s_l1 = [float(x) if pd.notna(x) else 0.0 for x in sub_h["L1 (A)"]]
+            s_l2 = [float(x) if pd.notna(x) else 0.0 for x in sub_h["L2 (A)"]]
+            s_l3 = [float(x) if pd.notna(x) else 0.0 for x in sub_h["L3 (A)"]]
+            cats = [pd.to_datetime(x).strftime("%d/%m %H:%M") if pd.notnull(x) else "" for x in sub_h["fecha"]]
+            step_c = max(1, len(cats) // 5)
+            cats_lbl = [c if idx % step_c == 0 else "" for idx, c in enumerate(cats)]
+        else:
+            s_l1 = [data_inf["l1_val"]] * 4
+            s_l2 = [data_inf["l2_val"]] * 4
+            s_l3 = [data_inf["l3_val"]] * 4
+            cats_lbl = ["", "", "", ""]
+
+        lc1.data = [s_l1, s_l2, s_l3]
+        lc1.categoryAxis.categoryNames = cats_lbl
+        lc1.lines[0].strokeColor = colors.HexColor("#2563EB")
+        lc1.lines[1].strokeColor = colors.HexColor("#EA580C")
+        lc1.lines[2].strokeColor = colors.HexColor("#16A34A")
+        for idx_l in range(3):
+            lc1.lines[idx_l].strokeWidth = 1.3
+        d_g1.add(lc1)
+        story.append(d_g1)
+        story.append(Spacer(1, 4))
+
+        d_g2 = Drawing(W - 56, 108)
+        d_g2.add(Rect(0, 0, W - 56, 108, fillColor=colors.white, strokeColor=gris_borde, strokeWidth=0.5))
+        d_g2.add(String((W - 56) / 2.0, 96, "Calidad del Suministro Eléctrico", fontName="Helvetica-Bold", fontSize=8.5, fillColor=texto_osc, textAnchor="middle"))
+        bc2 = VerticalBarChart()
+        bc2.x = 36
+        bc2.y = 16
+        bc2.width = W - 108
+        bc2.height = 68
+        bc2.valueAxis.valueMin = 0
+        bc2.valueAxis.valueMax = 240
+        bc2.valueAxis.valueStep = 60
+        bc2.valueAxis.labels.fontSize = 7
+        bc2.categoryAxis.labels.fontSize = 6.5
+
+        if df_hist_p is not None and not df_hist_p.empty and "fecha" in df_hist_p.columns:
+            cols_v = [c for c in ("V_L1 (V)", "V_L2 (V)", "V_L3 (V)") if c in df_hist_p.columns]
+            v_min_s = df_hist_p[cols_v].apply(pd.to_numeric, errors="coerce").min(axis=1) if cols_v else pd.Series([220.0] * len(df_hist_p))
+            df_d = pd.DataFrame({"d": pd.to_datetime(df_hist_p["fecha"], errors="coerce").dt.floor("1D"), "v": v_min_s}).dropna().groupby("d", as_index=False)["v"].min().tail(15)
+            bc2.data = [[round(float(x), 1) for x in df_d["v"]]]
+            step_d = max(1, len(df_d) // 5)
+            bc2.categoryAxis.categoryNames = [pd.to_datetime(dt).strftime("%d/%m") if i % step_d == 0 else "" for i, dt in enumerate(df_d["d"])]
+        else:
+            bc2.data = [[220.0] * 6]
+            bc2.categoryAxis.categoryNames = ["", "", "", "", "", ""]
+
+        bc2.bars[0].fillColor = colors.HexColor("#2563EB")
+        d_g2.add(bc2)
+        story.append(d_g2)
+        story.append(Spacer(1, 6))
+
+        story.append(_banner_seccion("HALLAZGOS PRINCIPALES"))
+        story.append(Spacer(1, 3))
+        for h_txt in data_inf["hallazgos_principales"]:
+            story.append(Paragraph(f"•  {h_txt}", st_bullet))
+
+        # --- PAGINA 2 ---
+        story.append(PageBreak())
+        story.append(_banner_seccion("DETALLE TÉCNICO"))
+        story.append(Spacer(1, 4))
+        story.append(Paragraph("A. Comportamiento por Fase", st_subh))
+
+        filas_param = [
+            [
+                Paragraph("<font color='white'><b>Parámetro</b></font>", st_body),
+                Paragraph("<font color='white'><b>Resultado</b></font>", st_body),
+            ]
+        ]
+        for p_lbl, r_lbl in data_inf["tabla_parametros"]:
+            filas_param.append([
+                Paragraph(f"<b>{p_lbl}</b>", st_body),
+                Paragraph(f"<b>{r_lbl}</b>", st_body),
+            ])
+
+        t_param = Table(filas_param, colWidths=[175, 85])
+        t_param.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), azul_osc),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, gris_suave]),
+            ("GRID", (0, 0), (-1, -1), 0.5, gris_borde),
+            ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ]))
+
+        d_bar_fases = Drawing(285, 128)
+        d_bar_fases.add(Rect(0, 0, 285, 128, fillColor=colors.white, strokeColor=gris_borde, strokeWidth=0.5))
+        d_bar_fases.add(String(142.5, 115, "Corrientes por Fase", fontName="Helvetica-Bold", fontSize=8.5, fillColor=texto_osc, textAnchor="middle"))
+        bc_f = VerticalBarChart()
+        bc_f.x = 34
+        bc_f.y = 18
+        bc_f.width = 235
+        bc_f.height = 84
+        bc_f.valueAxis.valueMin = 0
+        bc_f.valueAxis.valueMax = max(150, math.ceil(max(data_inf["l1_val"], data_inf["l2_val"], data_inf["l3_val"], 1.0) * 1.15 / 25.0) * 25)
+        bc_f.valueAxis.valueStep = bc_f.valueAxis.valueMax / 3.0
+        bc_f.valueAxis.labels.fontSize = 7
+        bc_f.categoryAxis.labels.fontSize = 8
+        bc_f.data = [[round(data_inf["l1_val"], 2), round(data_inf["l2_val"], 2), round(data_inf["l3_val"], 2)]]
+        bc_f.categoryAxis.categoryNames = ["L1", "L2", "L3"]
+        bc_f.bars[0].fillColor = colors.HexColor("#2563EB")
+        d_bar_fases.add(bc_f)
+
+        t_sec_a = Table([[t_param, d_bar_fases]], colWidths=[266, 290])
+        t_sec_a.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ]))
+        story.append(t_sec_a)
+        story.append(Spacer(1, 8))
+
+        story.append(Paragraph("B. Calidad del Suministro Eléctrico", st_subh))
+        filas_ev = [
+            [
+                Paragraph("<font color='white'><b>Fecha / Periodo</b></font>", st_body),
+                Paragraph("<font color='white'><b>Comportamiento Detectado</b></font>", st_body),
+            ]
+        ]
+        if data_inf["eventos_detalle"]:
+            for ev_row in data_inf["eventos_detalle"]:
+                filas_ev.append([
+                    Paragraph(ev_row["periodo"], st_body),
+                    Paragraph(ev_row["comportamiento"], st_body),
+                ])
+        else:
+            filas_ev.append([
+                Paragraph("Periodo evaluado (30 días)", st_body),
+                Paragraph("Sin eventos críticos de caída de tensión detectados", st_body),
+            ])
+
+        t_ev = Table(filas_ev, colWidths=[230, 326])
+        t_ev.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), azul_osc),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, gris_suave]),
+            ("GRID", (0, 0), (-1, -1), 0.5, gris_borde),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ]))
+        story.append(t_ev)
+        story.append(Spacer(1, 8))
+
+        story.append(Paragraph("✓  Diagnóstico Técnico", st_subh))
+        story.append(Paragraph(data_inf["diagnostico_tecnico"], st_body))
+        story.append(Spacer(1, 8))
+
+        story.append(_banner_seccion("ACCIONES RECOMENDADAS (PRIORIDAD ALTA)"))
+        story.append(Spacer(1, 4))
+        for idx_ac, acc_txt in enumerate(data_inf["acciones_prioritarias"], start=1):
+            story.append(Paragraph(f"<b>{idx_ac}.</b>  {acc_txt}", st_bullet))
+            story.append(Spacer(1, 2))
+
+        story.append(Spacer(1, 6))
+        story.append(_banner_seccion("CONCLUSIÓN EJECUTIVA"))
+        story.append(Spacer(1, 4))
+        story.append(Paragraph(data_inf["conclusion_ejecutiva"], st_body))
+
+        doc.build(
+            story,
+            onFirstPage=lambda c, d: _dibujar_marco_pagina(c, 1, es_pag2=False),
+            onLaterPages=lambda c, d: _dibujar_marco_pagina(c, 2, es_pag2=True),
         )
-        story.append(Paragraph(sec["calidad_txt"], st_body))
-        for ev_txt in bajones_info.get("fechas_resumen") or []:
-            story.append(Paragraph(f"- {ev_txt}", st_body))
-
-        story.append(Paragraph("4. DICTAMEN Y ACCIONES RECOMENDADAS", st_h2))
-        story.append(Paragraph("PRIORIDAD ALTA DE INSPECCIÓN", st_prio))
-        for idx_acc, acc_txt in enumerate(sec["acciones"], start=1):
-            story.append(Paragraph(f"{idx_acc}. {acc_txt}", st_body))
-
-        story.append(Paragraph("5. CONCLUSIÓN EJECUTIVA", st_h2))
-        story.append(Paragraph(sec["conclusion_txt"], st_body))
-
-        if grafico_png_bytes:
-            try:
-                story.append(Paragraph("6. GRÁFICOS HISTÓRICOS DE 30 DÍAS", st_h2))
-                img_buf = io.BytesIO(grafico_png_bytes)
-                img_rl = RLImage(img_buf)
-                ancho_max = 540.0
-                alto_max = 500.0
-                escala = min(ancho_max / float(img_rl.imageWidth), alto_max / float(img_rl.imageHeight))
-                img_rl.drawWidth = float(img_rl.imageWidth) * escala
-                img_rl.drawHeight = float(img_rl.imageHeight) * escala
-                story.append(img_rl)
-            except Exception:
-                pass
-
-        story.append(Paragraph(sec["fuente_txt"], st_foot))
-
-        doc.build(story)
         return buf.getvalue()
     except Exception:
-        lineas_raw = [
-            f"MONITOREO ELECTROMECANICO - {_limpiar_ascii_pdf(sec['condicion_badge'])}",
-            f"POZO {_limpiar_ascii_pdf(pozo_nombre)}",
-            _limpiar_ascii_pdf(sec["periodo_txt"]),
-            "",
-            "1. RESUMEN DEL ESTADO OPERATIVO",
-            f"Desbalance de corriente: {_limpiar_ascii_pdf(sec['di_str'])} | Desbalance de voltaje: {_limpiar_ascii_pdf(sec['dv_str'])}",
-            f"Corriente promedio: {_limpiar_ascii_pdf(sec['iprom_str'])} | Voltaje promedio: {_limpiar_ascii_pdf(sec['vprom_str'])}",
-            "",
-            "2. PRINCIPAL HALLAZGO",
-            f"L1: {sec['l1_val']:.2f} A | L2: {sec['l2_val']:.2f} A | L3: {sec['l3_val']:.2f} A",
-            f"Diagnostico: {_limpiar_ascii_pdf(sec['hallazgo_diag'])}",
-            "",
-            "3. CALIDAD DEL SUMINISTRO ELECTRICO",
-            f"Eventos de caida de tension: {sec['n_baj']}",
-            _limpiar_ascii_pdf(sec["calidad_txt"]),
-            "",
-            "4. DICTAMEN Y ACCIONES RECOMENDADAS",
-            "PRIORIDAD ALTA DE INSPECCION",
-        ] + [f"{i}. {_limpiar_ascii_pdf(a)}" for i, a in enumerate(sec["acciones"], 1)] + [
-            "",
-            "5. CONCLUSION EJECUTIVA",
-            _limpiar_ascii_pdf(sec["conclusion_txt"]),
-            "",
-            _limpiar_ascii_pdf(sec["fuente_txt"]),
-        ]
+        txt_p1 = (
+            f"MIAA - INFORME EJECUTIVO / DIAGNOSTICO ELECTROMECANICO DE POZO\n"
+            f"POZO {data_inf['pozo_nombre']} | {data_inf['periodo_eval']} | {data_inf['folio_txt']} | {data_inf['fecha_txt']}\n"
+            f"RESUMEN EJECUTIVO: {data_inf['resumen_txt']}\n"
+            f"ALERTA: {data_inf['alerta_txt']}\n"
+            f"INDICADORES CLAVE: D_I={data_inf['di_val']:.2f}% ({data_inf['estado_di_lbl']}) | "
+            f"D_V={data_inf['dv_val']:.2f}% ({data_inf['estado_dv_lbl']}) | "
+            f"I_prom={data_inf['iprom_val']:.2f} A | Eventos={data_inf['n_eventos']}\n"
+            f"HALLAZGOS PRINCIPALES: " + " ; ".join(data_inf["hallazgos_principales"])
+        )
+        txt_p2 = (
+            f"DETALLE TECNICO - POZO {data_inf['pozo_nombre']}\n"
+            f"A. Comportamiento por Fase: L1={data_inf['l1_val']:.2f} A | L2={data_inf['l2_val']:.2f} A | L3={data_inf['l3_val']:.2f} A | "
+            f"I_prom={data_inf['iprom_val']:.2f} A | Max({data_inf['fase_max_i']})={data_inf['imax_val']:.2f} A\n"
+            f"B. Calidad del Suministro Electrico: " + (" ; ".join([f"{r['periodo']}: {r['comportamiento']}" for r in data_inf["eventos_detalle"]]) or "Sin eventos") + "\n"
+            f"Diagnostico Tecnico: {data_inf['diagnostico_tecnico']}\n"
+            f"Acciones Recomendadas: " + " | ".join([f"{i}. {a}" for i, a in enumerate(data_inf["acciones_prioritarias"], 1)]) + "\n"
+            f"Conclusion Ejecutiva: {data_inf['conclusion_ejecutiva']}"
+        )
 
-        ops = []
-        y_pos = 755
-        for ln in lineas_raw:
-            for pos in range(0, max(1, len(ln)), 82):
-                seg = ln[pos : pos + 82]
-                ops.append(f"BT /F1 9 Tf 36 {y_pos} Td ({seg}) Tj ET")
-                y_pos -= 13
-                if y_pos < 40:
-                    break
-            if y_pos < 40:
-                break
+        def _esc(s):
+            return s.encode("ascii", "ignore").decode("ascii").replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
-        stream_content = "\n".join(ops)
+        def _stream_lines(bloque):
+            ops = []
+            y = 750
+            for raw_l in bloque.splitlines():
+                for k in range(0, max(1, len(raw_l)), 86):
+                    ops.append(f"BT /F1 8.5 Tf 34 {y} Td ({_esc(raw_l[k:k+86])}) Tj ET")
+                    y -= 12
+            return "\n".join(ops)
+
+        s1 = _stream_lines(txt_p1)
+        s2 = _stream_lines(txt_p2)
         return (
             "%PDF-1.4\n"
             "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
-            "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            "2 0 obj << /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >> endobj\n"
             "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n"
-            f"4 0 obj << /Length {len(stream_content)} >> stream\n{stream_content}\nendstream endobj\n"
+            f"4 0 obj << /Length {len(s1)} >> stream\n{s1}\nendstream endobj\n"
             "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
-            "xref\n0 6\n0000000000 65535 f \n"
-            "trailer << /Size 6 /Root 1 0 R >>\nstartxref\n0\n%%EOF"
+            "6 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n"
+            f"7 0 obj << /Length {len(s2)} >> stream\n{s2}\nendstream endobj\n"
+            "xref\n0 8\n0000000000 65535 f \n"
+            "trailer << /Size 8 /Root 1 0 R >>\nstartxref\n0\n%%EOF"
         ).encode("ascii", errors="ignore")
+
+
+def _render_hoja_miaa_ui(data_inf: dict, fig_barras: go.Figure, fig_p1: go.Figure):
+    st.markdown(
+        """
+        <style>
+        .miaa-sheet {
+            background: #FFFFFF;
+            color: #0F172A;
+            border: 1px solid #CBD5E1;
+            border-radius: 6px;
+            padding: 18px 22px 14px 22px;
+            margin-bottom: 14px;
+            box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
+        }
+        .miaa-banner-pozo {
+            background: linear-gradient(90deg, #0B3C78 0%, #1256A8 100%);
+            color: #FFFFFF;
+            padding: 12px 16px;
+            border-radius: 4px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin: 10px 0 14px 0;
+        }
+        .miaa-sec-bar {
+            background: #1256A8;
+            color: #FFFFFF;
+            font-weight: 700;
+            font-size: 12px;
+            letter-spacing: 0.4px;
+            padding: 6px 10px;
+            border-radius: 3px;
+            margin: 10px 0 8px 0;
+            text-transform: uppercase;
+        }
+        .miaa-resumen-txt {
+            color: #1E293B;
+            font-size: 13px;
+            line-height: 1.45;
+            margin-bottom: 8px;
+        }
+        .miaa-alerta-box {
+            background: #FEF2F2;
+            border: 1px solid #FCA5A5;
+            border-left: 4px solid #DC2626;
+            color: #B91C1C;
+            font-weight: 700;
+            font-size: 12.5px;
+            padding: 8px 12px;
+            border-radius: 3px;
+            margin-bottom: 10px;
+        }
+        .miaa-kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 8px;
+            margin: 6px 0 12px 0;
+        }
+        .miaa-kpi-card {
+            border: 1px solid #CBD5E1;
+            border-radius: 4px;
+            overflow: hidden;
+            text-align: center;
+            background: #F8FAFC;
+        }
+        .miaa-kpi-hdr {
+            background: #1256A8;
+            color: #FFFFFF;
+            font-size: 11px;
+            font-weight: 700;
+            padding: 4px 6px;
+        }
+        .miaa-kpi-val {
+            font-size: 20px;
+            font-weight: 800;
+            padding: 8px 6px 2px 6px;
+            line-height: 1.1;
+        }
+        .miaa-kpi-sub {
+            font-size: 10.5px;
+            font-weight: 600;
+            padding: 0 6px 7px 6px;
+        }
+        .miaa-subh {
+            color: #0B3C78;
+            font-size: 13.5px;
+            font-weight: 700;
+            margin: 10px 0 6px 0;
+        }
+        .miaa-tbl {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+            margin-bottom: 10px;
+        }
+        .miaa-tbl th {
+            background: #0B3C78;
+            color: #FFFFFF;
+            padding: 6px 8px;
+            text-align: left;
+            border: 1px solid #CBD5E1;
+        }
+        .miaa-tbl td {
+            padding: 6px 8px;
+            border: 1px solid #CBD5E1;
+            color: #0F172A;
+        }
+        .miaa-tbl tr:nth-child(even) td {
+            background: #F8FAFC;
+        }
+        .miaa-diag-box {
+            background: #F0FDF4;
+            border-left: 4px solid #16A34A;
+            padding: 8px 12px;
+            font-size: 12.5px;
+            color: #0F172A;
+            margin-bottom: 10px;
+        }
+        .miaa-accion-item {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 12.5px;
+            color: #0F172A;
+            margin: 5px 0;
+        }
+        .miaa-badge-num {
+            background: #1256A8;
+            color: #FFFFFF;
+            font-weight: 700;
+            font-size: 11px;
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+        .miaa-conclusion-box {
+            background: #F8FAFC;
+            border: 1px solid #CBD5E1;
+            border-left: 4px solid #0B3C78;
+            padding: 9px 12px;
+            font-size: 12.5px;
+            line-height: 1.45;
+            color: #0F172A;
+            margin-bottom: 10px;
+        }
+        .miaa-footer-p1 {
+            background: #0B3C78;
+            color: #FFFFFF;
+            font-size: 11px;
+            padding: 6px 12px;
+            border-radius: 3px;
+            display: flex;
+            justify-content: space-between;
+            margin-top: 8px;
+        }
+        .miaa-footer-p2 {
+            border-top: 1px solid #CBD5E1;
+            padding-top: 8px;
+            margin-top: 10px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 11px;
+            color: #475569;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # --- PÁGINA 1 (VISTA MIAA) ---
+    st.markdown('<div class="miaa-sheet">', unsafe_allow_html=True)
+    col_l1, col_r1 = st.columns([1.15, 2.2])
+    with col_l1:
+        st.markdown(
+            '<div style="color:#0B3C78;font-weight:800;font-size:18px;line-height:1.1;">◇ MIAA</div>'
+            '<div style="color:#475569;font-size:10.5px;">Modelo Integral de Aguas de Aguascalientes</div>',
+            unsafe_allow_html=True,
+        )
+    with col_r1:
+        st.markdown(
+            '<div style="border-left:1.5px solid #CBD5E1;padding-left:12px;">'
+            '<div style="color:#0B3C78;font-weight:800;font-size:15px;">INFORME EJECUTIVO</div>'
+            '<div style="color:#1256A8;font-weight:700;font-size:11px;">DIAGNÓSTICO ELECTROMECÁNICO DE POZO</div>'
+            '<div style="color:#475569;font-size:10.5px;">Sistema de Monitoreo y Análisis SCADA</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+
+    st.markdown(
+        f'<div class="miaa-banner-pozo">'
+        f'<div><div style="font-size:20px;font-weight:800;">POZO {data_inf["pozo_nombre"]}</div>'
+        f'<div style="font-size:11.5px;opacity:0.92;">{data_inf["periodo_eval"]}</div></div>'
+        f'<div style="text-align:right;font-size:11px;">'
+        f'<div><b>{data_inf["folio_txt"]}</b></div>'
+        f'<div>{data_inf["fecha_txt"]}</div></div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div class="miaa-sec-bar">☑ RESUMEN EJECUTIVO</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="miaa-resumen-txt">{data_inf["resumen_txt"]}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="miaa-alerta-box">⚠ {data_inf["alerta_txt"]}</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="miaa-sec-bar">▮ INDICADORES CLAVE</div>', unsafe_allow_html=True)
+    dv_str = f"{data_inf['dv_val']:.2f} %" if data_inf["tiene_dv"] else "N/A"
+    st.markdown(
+        f'<div class="miaa-kpi-grid">'
+        f'<div class="miaa-kpi-card"><div class="miaa-kpi-hdr">Desbalance de Corriente</div>'
+        f'<div class="miaa-kpi-val" style="color:{data_inf["color_di"]};">{data_inf["di_val"]:.2f} %</div>'
+        f'<div class="miaa-kpi-sub" style="color:{data_inf["color_di"]};">{data_inf["estado_di_lbl"]}</div></div>'
+        f'<div class="miaa-kpi-card"><div class="miaa-kpi-hdr">Desbalance de Voltaje</div>'
+        f'<div class="miaa-kpi-val" style="color:{data_inf["color_dv"]};">{dv_str}</div>'
+        f'<div class="miaa-kpi-sub" style="color:{data_inf["color_dv"]};">{data_inf["estado_dv_lbl"]}</div></div>'
+        f'<div class="miaa-kpi-card"><div class="miaa-kpi-hdr">Corriente Promedio</div>'
+        f'<div class="miaa-kpi-val" style="color:#0B3C78;">{data_inf["iprom_val"]:.2f} A</div>'
+        f'<div class="miaa-kpi-sub" style="color:#475569;">Promedio 3 fases</div></div>'
+        f'<div class="miaa-kpi-card"><div class="miaa-kpi-hdr">Eventos de Tensión</div>'
+        f'<div class="miaa-kpi-val" style="color:#DC2626;">{data_inf["n_eventos"]}</div>'
+        f'<div class="miaa-kpi-sub" style="color:#475569;">Registrados</div></div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div class="miaa-sec-bar">📈 ANÁLISIS GRÁFICO</div>', unsafe_allow_html=True)
+    st.plotly_chart(fig_p1, use_container_width=True, key=f"fig_miaa_p1_{data_inf['pozo_nombre']}")
+
+    st.markdown('<div class="miaa-sec-bar">🔍 HALLAZGOS PRINCIPALES</div>', unsafe_allow_html=True)
+    bullets_html = "".join([f'<li style="margin-bottom:3px;">{h}</li>' for h in data_inf["hallazgos_principales"]])
+    st.markdown(f'<ul style="margin:4px 0 8px 18px;font-size:12.5px;color:#0F172A;">{bullets_html}</ul>', unsafe_allow_html=True)
+
+    st.markdown(
+        f'<div class="miaa-footer-p1">'
+        f'<span><b>{data_inf["lema_pie"]}</b></span>'
+        f'<span>Página 1 de 2</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    # --- PÁGINA 2 (VISTA MIAA) ---
+    st.markdown('<div class="miaa-sheet">', unsafe_allow_html=True)
+    col_l2, col_r2 = st.columns([1.2, 2.0])
+    with col_l2:
+        st.markdown(
+            '<div style="color:#0B3C78;font-weight:800;font-size:18px;line-height:1.1;">◇ MIAA</div>'
+            '<div style="color:#475569;font-size:10.5px;">Modelo Integral de Aguas de Aguascalientes</div>',
+            unsafe_allow_html=True,
+        )
+    with col_r2:
+        st.markdown(
+            f'<div style="text-align:right;">'
+            f'<div style="color:#0B3C78;font-weight:800;font-size:15px;">Informe Ejecutivo – Pozo {data_inf["pozo_nombre"]}</div>'
+            f'<div style="color:#475569;font-size:11px;">Diagnóstico Electromecánico</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+    st.markdown('<hr style="border:none;border-top:2px solid #1256A8;margin:8px 0 10px 0;">', unsafe_allow_html=True)
+
+    st.markdown('<div class="miaa-sec-bar">⚙ DETALLE TÉCNICO</div>', unsafe_allow_html=True)
+    st.markdown('<div class="miaa-subh">A. Comportamiento por Fase</div>', unsafe_allow_html=True)
+
+    col_ta, col_ga = st.columns([1.05, 1.15])
+    with col_ta:
+        filas_html = "".join([
+            f'<tr><td><b>{p_lbl}</b></td><td style="text-align:right;font-weight:700;">{r_lbl}</td></tr>'
+            for p_lbl, r_lbl in data_inf["tabla_parametros"]
+        ])
+        st.markdown(
+            f'<table class="miaa-tbl"><thead><tr><th>Parámetro</th><th style="text-align:right;">Resultado</th></tr></thead><tbody>{filas_html}</tbody></table>',
+            unsafe_allow_html=True,
+        )
+    with col_ga:
+        st.plotly_chart(fig_barras, use_container_width=True, key=f"fig_miaa_barras_{data_inf['pozo_nombre']}")
+
+    st.markdown('<div class="miaa-subh">B. Calidad del Suministro Eléctrico</div>', unsafe_allow_html=True)
+    if data_inf["eventos_detalle"]:
+        ev_rows_html = "".join([
+            f'<tr><td>{ev["periodo"]}</td><td>{ev["comportamiento"]}</td></tr>'
+            for ev in data_inf["eventos_detalle"]
+        ])
+    else:
+        ev_rows_html = '<tr><td>Periodo evaluado (30 días)</td><td>Sin eventos de caída de tensión detectados</td></tr>'
+    st.markdown(
+        f'<table class="miaa-tbl"><thead><tr><th>Fecha / Periodo</th><th>Comportamiento Detectado</th></tr></thead><tbody>{ev_rows_html}</tbody></table>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div class="miaa-subh">✓ Diagnóstico Técnico</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="miaa-diag-box">{data_inf["diagnostico_tecnico"]}</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="miaa-sec-bar">⚠ ACCIONES RECOMENDADAS (PRIORIDAD ALTA)</div>', unsafe_allow_html=True)
+    acciones_html = "".join([
+        f'<div class="miaa-accion-item"><span class="miaa-badge-num">{idx_ac}</span><span>{acc}</span></div>'
+        for idx_ac, acc in enumerate(data_inf["acciones_prioritarias"], start=1)
+    ])
+    st.markdown(f'<div style="margin-bottom:10px;">{acciones_html}</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="miaa-sec-bar">💡 CONCLUSIÓN EJECUTIVA</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="miaa-conclusion-box">{data_inf["conclusion_ejecutiva"]}</div>', unsafe_allow_html=True)
+
+    st.markdown(
+        f'<div class="miaa-footer-p2">'
+        f'<div><div style="font-weight:700;color:#0B3C78;">{data_inf["area_pie_1"]}</div><div>{data_inf["area_pie_2"]}</div></div>'
+        f'<div style="text-align:center;">◇ <b>MIAA</b></div>'
+        f'<div style="font-weight:600;">Página 2 de 2</div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown('</div>', unsafe_allow_html=True)
 
 
 def _obtener_engine_scada():
@@ -7573,36 +8343,30 @@ def render_pestana_energetico():
         fig_p = _construir_figura_pozo_30d(pozo_elegido, df_hist_p)
         st.plotly_chart(fig_p, use_container_width=True)
 
-        sec_inf = _construir_secciones_informe(pozo_elegido, info_p, bajones_info, umbral_bajon_pct)
-        with st.expander("📄 Informe Ejecutivo del Pozo y Exportación PDF", expanded=False):
-            st.markdown(f"**{sec_inf['condicion_badge']}** — *{sec_inf['periodo_txt']}*")
-            st.markdown(f"**Principal hallazgo:** {sec_inf['hallazgo_diag']}")
-            st.markdown(f"**Calidad del suministro:** {sec_inf['calidad_txt']}")
-            if bajones_info.get("fechas_resumen"):
-                for ev_line in bajones_info["fechas_resumen"]:
-                    st.markdown(f"- {ev_line}")
-            st.markdown("**Acciones recomendadas (Prioridad alta):**")
-            for idx_a, acc in enumerate(sec_inf["acciones"], start=1):
-                st.markdown(f"{idx_a}. {acc}")
-            st.markdown(f"**Conclusión ejecutiva:** {sec_inf['conclusion_txt']}")
+        data_inf = _construir_datos_informe_miaa(
+            pozo_nombre=pozo_elegido,
+            info_p=info_p,
+            df_hist_p=df_hist_p,
+            bajones_info=bajones_info,
+            umbral_bajon_pct=umbral_bajon_pct,
+        )
+        fig_barras_miaa, fig_p1_miaa = _figuras_informe_miaa_plotly(data_inf, df_hist_p)
 
-            png_bytes = _exportar_grafico_png_bytes(fig_p)
-            pdf_bytes = _generar_pdf_informe_ejecutivo(
-                pozo_nombre=pozo_elegido,
-                info_p=info_p,
-                sec=sec_inf,
-                bajones_info=bajones_info,
-                grafico_png_bytes=png_bytes,
-            )
+        with st.expander("📄 Informe Ejecutivo del Pozo y Exportación PDF", expanded=True):
+            pdf_bytes = _generar_pdf_miaa_dos_paginas(data_inf, df_hist_p)
             st.download_button(
                 label=f"📥 Descargar Informe PDF — Pozo {pozo_elegido}",
                 data=pdf_bytes,
-                file_name=f"Informe_Energetico_{pozo_elegido}_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf",
+                file_name=f"Informe_Ejecutivo_{data_inf['codigo_pozo']}_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf",
                 mime="application/pdf",
                 key=f"dl_pdf_energ_{pozo_elegido}",
             )
+            _render_hoja_miaa_ui(data_inf, fig_barras_miaa, fig_p1_miaa)
 
 
+# ==============================================================================
+# CONTROL DE ACCESO DESDE EL BOTÓN DE ANÁLISIS ENERGÉTICO
+# ==============================================================================
 if st.session_state.get("solicitar_clave_energetico") and not st.session_state.get("acceso_energetico_ok"):
     _modal_password_energetico()
 
