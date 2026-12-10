@@ -6147,11 +6147,10 @@ elif tab_activa == "tanques":
 
     
 # ==============================================================================
-# PESTAÑA 4: ANALISIS ENERGETICO (CARGA RAPIDA + INFORME EJECUTIVO + PDF + CLAVE)
+# PESTAÑA 4: ANALISIS ENERGETICO (MODAL CON CONTRASEÑA "Admin" AL DAR CLIC)
 # ==============================================================================
 
 from datetime import datetime, timedelta
-import hashlib
 import hmac
 import io
 import unicodedata
@@ -6162,105 +6161,31 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 
-# --- CONFIGURACIÓN DE CONTRASEÑA PARA ANÁLISIS ENERGÉTICO ---
-# Puedes definir en .streamlit/secrets.toml:
-# [security]
-# energetico_password = "tu_clave_segura"
-# o bien usar la validación de usuarios de la BD / rol administrador.
-_CLAVE_ENERGETICO_RESPALDO = "MIAA_ENERGIA_2026"
+CLAVE_ENERGETICO = "Admin"
 
 
-def _obtener_clave_energetico_esperada() -> str:
-    try:
-        sec_cfg = st.secrets.get("security", {})
-        if isinstance(sec_cfg, dict) and sec_cfg.get("energetico_password"):
-            return str(sec_cfg["energetico_password"])
-    except Exception:
-        pass
-    return _CLAVE_ENERGETICO_RESPALDO
+@st.dialog("🔐 Acceso a Análisis Energético")
+def _modal_password_energetico():
+    st.write("Ingresa la contraseña para acceder a **Análisis Energético**:")
+    with st.form("form_modal_energetico", clear_on_submit=True):
+        clave = st.text_input("Contraseña", type="password", key="input_pwd_modal_energetico")
+        col_ok, col_cancel = st.columns(2)
+        with col_ok:
+            confirmar = st.form_submit_button("Entrar", use_container_width=True)
+        with col_cancel:
+            cancelar = st.form_submit_button("Cancelar", use_container_width=True)
 
-
-def _verificar_acceso_energetico() -> bool:
-    """Valida acceso a la Pestaña 4 mediante sesión de administrador o contraseña."""
-    if "acceso_energetico_ok" not in st.session_state:
-        st.session_state.acceso_energetico_ok = False
-
-    rol_actual = str(st.session_state.get("rol", "")).strip().lower()
-    if rol_actual in ("admin", "administrador"):
-        st.session_state.acceso_energetico_ok = True
-        return True
-
-    if st.session_state.acceso_energetico_ok:
-        return True
-
-    st.markdown(
-        """
-        <div style="background:linear-gradient(145deg,#071322 0%,#040b14 100%);
-                    border:1px solid rgba(0,229,255,0.35);
-                    border-left:5px solid #00e5ff;
-                    border-radius:10px;
-                    padding:20px 24px;
-                    max-width:480px;
-                    margin:16px 0;">
-            <div style="color:#00e5ff;font-size:12px;font-weight:700;letter-spacing:1px;">
-                // SEGURIDAD DE MÓDULO ENERGÉTICO
-            </div>
-            <div style="color:#ffffff;font-size:18px;font-weight:700;margin:6px 0 4px 0;">
-                Autorización requerida para Análisis Energético
-            </div>
-            <div style="color:#94a3b8;font-size:13px;">
-                Ingresa la contraseña del módulo (o tus credenciales de usuario) para consultar telemetría eléctrica y generar informes PDF.
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    with st.form("form_clave_energetico", clear_on_submit=False):
-        usuario_opcional = st.text_input(
-            "Usuario (opcional si usas clave del módulo)",
-            value=str(st.session_state.get("usuario_actual", "")),
-            key="usr_energetico_input",
-        )
-        pwd_ingresada = st.text_input(
-            "Contraseña",
-            type="password",
-            key="pwd_energetico_input",
-        )
-        col_btn1, col_btn2 = st.columns([2, 1])
-        with col_btn1:
-            enviar_clave = st.form_submit_button("🔓 Desbloquear Análisis Energético")
-        with col_btn2:
-            limpiar_clave = st.form_submit_button("Limpiar")
-
-    if limpiar_clave:
-        st.session_state.acceso_energetico_ok = False
+    if cancelar:
+        st.session_state.solicitar_clave_energetico = False
         st.rerun()
 
-    if enviar_clave:
-        clave_esperada = _obtener_clave_energetico_esperada()
-        ok_clave_directa = bool(pwd_ingresada) and hmac.compare_digest(
-            hashlib.sha256(str(pwd_ingresada).encode("utf-8")).hexdigest(),
-            hashlib.sha256(clave_esperada.encode("utf-8")).hexdigest(),
-        )
-
-        ok_credenciales_bd = False
-        if not ok_clave_directa and usuario_opcional.strip() and pwd_ingresada:
-            fn_verif = globals().get("verificar_credenciales")
-            if callable(fn_verif):
-                rol_bd = fn_verif(usuario_opcional.strip(), pwd_ingresada)
-                if rol_bd:
-                    ok_credenciales_bd = True
-                    st.session_state.rol = rol_bd
-
-        if ok_clave_directa or ok_credenciales_bd:
+    if confirmar:
+        if hmac.compare_digest(str(clave or ""), CLAVE_ENERGETICO):
             st.session_state.acceso_energetico_ok = True
-            st.success("✅ Acceso concedido al módulo de Análisis Energético.")
+            st.session_state.solicitar_clave_energetico = False
             st.rerun()
         else:
-            st.error("❌ Contraseña o credenciales incorrectas.")
-
-    return False
+            st.error("Contraseña incorrecta.")
 
 
 def _desempaquetar_scada(lectura):
@@ -7373,14 +7298,8 @@ def _construir_figura_pozo_30d(pozo_elegido: str, df_hist_p: pd.DataFrame) -> go
 def render_pestana_energetico():
     st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
 
-    if not _verificar_acceso_energetico():
-        return
-
-    col_auth_info, col_lock_btn = st.columns([5, 1])
-    with col_auth_info:
-        st.caption(f"Sesión activa · Rol: `{st.session_state.get('rol', 'usuario')}`")
-    with col_lock_btn:
-        if st.button("🔒 Bloquear", key="btn_lock_energetico", use_container_width=True):
+    if st.session_state.get("acceso_energetico_ok"):
+        if st.button("🔒 Bloquear acceso", key="btn_bloquear_energetico"):
             st.session_state.acceso_energetico_ok = False
             st.rerun()
 
@@ -7689,6 +7608,15 @@ def render_pestana_energetico():
             )
 
 
+# --- ACTIVACIÓN DESDE EL BOTÓN DE ANÁLISIS ENERGÉTICO ---
+# Si ya tenías un botón que cambia `tab_activa` o activa `solicitar_clave_energetico`:
+if st.session_state.get("solicitar_clave_energetico") and not st.session_state.get("acceso_energetico_ok"):
+    _modal_password_energetico()
+
 if tab_activa == "energetico":
-    st.markdown('<div class="titulo-superior">ANÁLISIS ENERGÉTICO DE POZOS</div>', unsafe_allow_html=True)
-    render_pestana_energetico()
+    if not st.session_state.get("acceso_energetico_ok"):
+        st.session_state.solicitar_clave_energetico = True
+        _modal_password_energetico()
+    else:
+        st.markdown('<div class="titulo-superior">ANÁLISIS ENERGÉTICO DE POZOS</div>', unsafe_allow_html=True)
+        render_pestana_energetico()
