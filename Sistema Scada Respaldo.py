@@ -6147,10 +6147,12 @@ elif tab_activa == "tanques":
 
     
 # ==============================================================================
-# PESTAÑA 4: ANALISIS ENERGETICO (CARGA RAPIDA + INFORME EJECUTIVO + PDF)
+# PESTAÑA 4: ANALISIS ENERGETICO (CARGA RAPIDA + INFORME EJECUTIVO + PDF + CLAVE)
 # ==============================================================================
 
 from datetime import datetime, timedelta
+import hashlib
+import hmac
 import io
 import unicodedata
 import pandas as pd
@@ -6158,6 +6160,107 @@ import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
+
+
+# --- CONFIGURACIÓN DE CONTRASEÑA PARA ANÁLISIS ENERGÉTICO ---
+# Puedes definir en .streamlit/secrets.toml:
+# [security]
+# energetico_password = "tu_clave_segura"
+# o bien usar la validación de usuarios de la BD / rol administrador.
+_CLAVE_ENERGETICO_RESPALDO = "MIAA_ENERGIA_2026"
+
+
+def _obtener_clave_energetico_esperada() -> str:
+    try:
+        sec_cfg = st.secrets.get("security", {})
+        if isinstance(sec_cfg, dict) and sec_cfg.get("energetico_password"):
+            return str(sec_cfg["energetico_password"])
+    except Exception:
+        pass
+    return _CLAVE_ENERGETICO_RESPALDO
+
+
+def _verificar_acceso_energetico() -> bool:
+    """Valida acceso a la Pestaña 4 mediante sesión de administrador o contraseña."""
+    if "acceso_energetico_ok" not in st.session_state:
+        st.session_state.acceso_energetico_ok = False
+
+    rol_actual = str(st.session_state.get("rol", "")).strip().lower()
+    if rol_actual in ("admin", "administrador"):
+        st.session_state.acceso_energetico_ok = True
+        return True
+
+    if st.session_state.acceso_energetico_ok:
+        return True
+
+    st.markdown(
+        """
+        <div style="background:linear-gradient(145deg,#071322 0%,#040b14 100%);
+                    border:1px solid rgba(0,229,255,0.35);
+                    border-left:5px solid #00e5ff;
+                    border-radius:10px;
+                    padding:20px 24px;
+                    max-width:480px;
+                    margin:16px 0;">
+            <div style="color:#00e5ff;font-size:12px;font-weight:700;letter-spacing:1px;">
+                // SEGURIDAD DE MÓDULO ENERGÉTICO
+            </div>
+            <div style="color:#ffffff;font-size:18px;font-weight:700;margin:6px 0 4px 0;">
+                Autorización requerida para Análisis Energético
+            </div>
+            <div style="color:#94a3b8;font-size:13px;">
+                Ingresa la contraseña del módulo (o tus credenciales de usuario) para consultar telemetría eléctrica y generar informes PDF.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    with st.form("form_clave_energetico", clear_on_submit=False):
+        usuario_opcional = st.text_input(
+            "Usuario (opcional si usas clave del módulo)",
+            value=str(st.session_state.get("usuario_actual", "")),
+            key="usr_energetico_input",
+        )
+        pwd_ingresada = st.text_input(
+            "Contraseña",
+            type="password",
+            key="pwd_energetico_input",
+        )
+        col_btn1, col_btn2 = st.columns([2, 1])
+        with col_btn1:
+            enviar_clave = st.form_submit_button("🔓 Desbloquear Análisis Energético")
+        with col_btn2:
+            limpiar_clave = st.form_submit_button("Limpiar")
+
+    if limpiar_clave:
+        st.session_state.acceso_energetico_ok = False
+        st.rerun()
+
+    if enviar_clave:
+        clave_esperada = _obtener_clave_energetico_esperada()
+        ok_clave_directa = bool(pwd_ingresada) and hmac.compare_digest(
+            hashlib.sha256(str(pwd_ingresada).encode("utf-8")).hexdigest(),
+            hashlib.sha256(clave_esperada.encode("utf-8")).hexdigest(),
+        )
+
+        ok_credenciales_bd = False
+        if not ok_clave_directa and usuario_opcional.strip() and pwd_ingresada:
+            fn_verif = globals().get("verificar_credenciales")
+            if callable(fn_verif):
+                rol_bd = fn_verif(usuario_opcional.strip(), pwd_ingresada)
+                if rol_bd:
+                    ok_credenciales_bd = True
+                    st.session_state.rol = rol_bd
+
+        if ok_clave_directa or ok_credenciales_bd:
+            st.session_state.acceso_energetico_ok = True
+            st.success("✅ Acceso concedido al módulo de Análisis Energético.")
+            st.rerun()
+        else:
+            st.error("❌ Contraseña o credenciales incorrectas.")
+
+    return False
 
 
 def _desempaquetar_scada(lectura):
@@ -7203,8 +7306,83 @@ def _aplicar_estilo_hud_grafico(fig_obj, height: int = None, hovermode: str = "c
     )
 
 
+def _construir_figura_pozo_30d(pozo_elegido: str, df_hist_p: pd.DataFrame) -> go.Figure:
+    fig_p = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.07,
+        subplot_titles=(
+            f"Corrientes por Fase (L1, L2, L3) — {pozo_elegido} (30 días)",
+            f"Voltajes por Fase (V_L1, V_L2, V_L3) — {pozo_elegido} (30 días)",
+            f"Desbalance D_I (%) y D_V (%) — {pozo_elegido} (30 días)",
+        ),
+    )
+
+    if df_hist_p is not None and not df_hist_p.empty:
+        fig_p.add_trace(
+            go.Scatter(x=df_hist_p["fecha"], y=df_hist_p["L1 (A)"], name="L1 (A)", mode="lines", line=dict(color="#00E5FF", width=1.8)),
+            row=1,
+            col=1,
+        )
+        fig_p.add_trace(
+            go.Scatter(x=df_hist_p["fecha"], y=df_hist_p["L2 (A)"], name="L2 (A)", mode="lines", line=dict(color="#22C55E", width=1.8)),
+            row=1,
+            col=1,
+        )
+        fig_p.add_trace(
+            go.Scatter(x=df_hist_p["fecha"], y=df_hist_p["L3 (A)"], name="L3 (A)", mode="lines", line=dict(color="#FF8C00", width=1.8)),
+            row=1,
+            col=1,
+        )
+
+        fig_p.add_trace(
+            go.Scatter(x=df_hist_p["fecha"], y=df_hist_p["V_L1 (V)"], name="V_L1 (V)", mode="lines", line=dict(color="#38BDF8", width=1.6)),
+            row=2,
+            col=1,
+        )
+        fig_p.add_trace(
+            go.Scatter(x=df_hist_p["fecha"], y=df_hist_p["V_L2 (V)"], name="V_L2 (V)", mode="lines", line=dict(color="#4ADE80", width=1.6)),
+            row=2,
+            col=1,
+        )
+        fig_p.add_trace(
+            go.Scatter(x=df_hist_p["fecha"], y=df_hist_p["V_L3 (V)"], name="V_L3 (V)", mode="lines", line=dict(color="#FACC15", width=1.6)),
+            row=2,
+            col=1,
+        )
+
+        fig_p.add_trace(
+            go.Scatter(x=df_hist_p["fecha"], y=df_hist_p["D_I (%)"], name="D_I (%)", mode="lines", line=dict(color="#FF4C4C", width=2.0)),
+            row=3,
+            col=1,
+        )
+        fig_p.add_trace(
+            go.Scatter(x=df_hist_p["fecha"], y=df_hist_p["D_V (%)"], name="D_V (%)", mode="lines", line=dict(color="#C084FC", width=1.8)),
+            row=3,
+            col=1,
+        )
+
+    _aplicar_estilo_hud_grafico(fig_p, height=760, hovermode="x unified")
+    fig_p.update_layout(
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, bgcolor="rgba(0,0,0,0)")
+    )
+    return fig_p
+
+
 def render_pestana_energetico():
     st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
+
+    if not _verificar_acceso_energetico():
+        return
+
+    col_auth_info, col_lock_btn = st.columns([5, 1])
+    with col_auth_info:
+        st.caption(f"Sesión activa · Rol: `{st.session_state.get('rol', 'usuario')}`")
+    with col_lock_btn:
+        if st.button("🔒 Bloquear", key="btn_lock_energetico", use_container_width=True):
+            st.session_state.acceso_energetico_ok = False
+            st.rerun()
 
     df_energ, meta_pozos, diag_info, motivo_vacio = construir_analisis_corrientes_pozos(
         incluir_ref_30d=True
@@ -7415,269 +7593,102 @@ def render_pestana_energetico():
                 "DESBALANCE D_V",
                 f"{dv_p:.2f}%" if info_p["D_V (%)"] is not None else "N/A",
                 info_p["Estado Voltaje"],
-                "#FF4C4C" if dv_p > 5.0 else ("#FFD700" if dv_p > 1.0 else "#22C55E"),
+                "#FF4C4C" if dv_p > 5.0 else ("#FF8C00" if dv_p > 2.0 else ("#FFD700" if dv_p > 1.0 else "#22C55E")),
                 ico_amarillo,
                 valor_size_px=22,
             )
         with d3:
             _render_tarjeta_hud(
-                "DIAGNÓSTICO",
-                info_p["Diagnóstico"],
-                info_p["Tendencia"],
-                "#FF4C4C" if "desbalanceados" in info_p["Diagnóstico"].lower() else ("#FF8C00" if "corriente" in info_p["Diagnóstico"].lower() else "#22C55E"),
-                ico_rojo,
-                valor_size_px=15,
-            )
-        with d4:
-            _render_tarjeta_hud(
                 "CORRIENTE PROM.",
-                f"{info_p['I_prom (A)']:.2f} A",
-                info_p["Fase Mayor Desv. I"],
+                f"{float(info_p['I_prom (A)']):.2f} A",
+                f"Desv. máx: {float(info_p['Desv. Máx I (A)']):.2f} A",
                 "#00E5FF",
                 ico_bolt,
                 valor_size_px=22,
             )
-        with d5:
+        with d4:
             _render_tarjeta_hud(
                 "VOLTAJE PROM.",
-                f"{int(round(info_p['V_prom (V)']))} V" if datos_p["tiene_voltaje"] else "N/A",
-                info_p["Fase Mayor Desv. V"],
+                f"{int(info_p['V_prom (V)'])} V" if info_p["D_V (%)"] is not None else "N/A",
+                f"Desv. máx: {int(info_p['Desv. Máx V (V)'])} V" if info_p["D_V (%)"] is not None else "Sin lectura",
                 "#38BDF8",
-                ico_amarillo,
+                ico_ok,
                 valor_size_px=22,
+            )
+        with d5:
+            _render_tarjeta_hud(
+                "TENDENCIA 30D",
+                info_p["Tendencia"],
+                f"Hace 30d: {float(info_p['D_I 30d (%)']):.2f}%" if info_p["D_I 30d (%)"] is not None else "Sin referencia 30d",
+                "#FF8C00" if "Anomalía" in info_p["Tendencia"] or "Empeorando" in info_p["Tendencia"] or "Deterioro" in info_p["Tendencia"] else "#22C55E",
+                ico_naranja,
+                valor_size_px=17,
             )
         with d6:
             _render_tarjeta_hud(
-                "PERDIDA DE ENERGIA DE CFE",
+                "CAÍDAS TENSIÓN",
                 str(n_baj_p),
-                f"Mín. {int(bajones_info['min_voltaje_v'])} V" if n_baj_p > 0 else "Sin pérdida",
+                f"Umbral >= {umbral_bajon_pct:.0f}% (30d)",
                 "#FF4C4C" if n_baj_p > 0 else "#22C55E",
-                ico_naranja,
+                ico_rojo if n_baj_p > 0 else ico_ok,
                 valor_size_px=22,
             )
 
-        fig_det = None
-        if not df_hist_p.empty:
-            fig_det = make_subplots(
-                rows=3,
-                cols=1,
-                shared_xaxes=True,
-                vertical_spacing=0.085,
-                subplot_titles=(
-                    f"Corrientes por Fase (L1, L2, L3) — {pozo_elegido}",
-                    f"Voltajes por Fase (voltaje_L1, voltaje_L2, voltaje_L3) — {pozo_elegido}",
-                    "Evolución del Desbalance de Corriente D_I (%) — Últimos 30 Días",
-                ),
-                row_heights=[0.34, 0.34, 0.32],
+        st.info(f"**Diagnóstico:** {info_p['Diagnóstico']} — {info_p['Detalle Diagnóstico']}")
+
+        col_fases_i, col_fases_v = st.columns(2)
+        with col_fases_i:
+            st.markdown("##### Distribución de Corriente por Fase")
+            max_i_val = max(float(info_p["I1 (A)"]), float(info_p["I2 (A)"]), float(info_p["I3 (A)"]), 1.0)
+            fase_crit_i_txt = str(info_p.get("Fase Mayor Desv. I", ""))
+            _render_barra_fase("L1", float(info_p["I1 (A)"]), max_i_val, fase_crit_i_txt.startswith("L1"))
+            _render_barra_fase("L2", float(info_p["I2 (A)"]), max_i_val, fase_crit_i_txt.startswith("L2"))
+            _render_barra_fase("L3", float(info_p["I3 (A)"]), max_i_val, fase_crit_i_txt.startswith("L3"))
+            st.caption(f"Mayor desviación corriente: {fase_crit_i_txt} | Tags: {info_p['Tags I']}")
+
+        with col_fases_v:
+            st.markdown("##### Voltajes por Fase")
+            v1_i, v2_i, v3_i = int(info_p["V_L1 (V)"]), int(info_p["V_L2 (V)"]), int(info_p["V_L3 (V)"])
+            max_v_val = max(v1_i, v2_i, v3_i, 1)
+            fase_crit_v_txt = str(info_p.get("Fase Mayor Desv. V", ""))
+            _render_barra_fase("V_L1", float(v1_i), float(max_v_val), "V_L1" in fase_crit_v_txt)
+            _render_barra_fase("V_L2", float(v2_i), float(max_v_val), "V_L2" in fase_crit_v_txt)
+            _render_barra_fase("V_L3", float(v3_i), float(max_v_val), "V_L3" in fase_crit_v_txt)
+            st.caption(f"Mayor desviación voltaje: {fase_crit_v_txt} | Tags: {info_p['Tags V']}")
+
+        fig_p = _construir_figura_pozo_30d(pozo_elegido, df_hist_p)
+        st.plotly_chart(fig_p, use_container_width=True)
+
+        sec_inf = _construir_secciones_informe(pozo_elegido, info_p, bajones_info, umbral_bajon_pct)
+        with st.expander("📄 Informe Ejecutivo del Pozo y Exportación PDF", expanded=False):
+            st.markdown(f"**{sec_inf['condicion_badge']}** — *{sec_inf['periodo_txt']}*")
+            st.markdown(f"**Principal hallazgo:** {sec_inf['hallazgo_diag']}")
+            st.markdown(f"**Calidad del suministro:** {sec_inf['calidad_txt']}")
+            if bajones_info.get("fechas_resumen"):
+                for ev_line in bajones_info["fechas_resumen"]:
+                    st.markdown(f"- {ev_line}")
+            st.markdown("**Acciones recomendadas (Prioridad alta):**")
+            for idx_a, acc in enumerate(sec_inf["acciones"], start=1):
+                st.markdown(f"{idx_a}. {acc}")
+            st.markdown(f"**Conclusión ejecutiva:** {sec_inf['conclusion_txt']}")
+
+            png_bytes = _exportar_grafico_png_bytes(fig_p)
+            pdf_bytes = _generar_pdf_informe_ejecutivo(
+                pozo_nombre=pozo_elegido,
+                info_p=info_p,
+                sec=sec_inf,
+                bajones_info=bajones_info,
+                grafico_png_bytes=png_bytes,
             )
-
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["L1 (A)"],
-                    mode="lines+markers",
-                    name="L1 (A)",
-                    line=dict(color="#00E5FF", width=2),
-                    marker=dict(size=4, color="#00E5FF"),
-                    fill="tozeroy",
-                    fillcolor="rgba(0, 229, 255, 0.12)",
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L1: <b>%{y:.2f} A</b><extra></extra>",
-                ),
-                row=1,
-                col=1,
+            st.download_button(
+                label=f"📥 Descargar Informe PDF — Pozo {pozo_elegido}",
+                data=pdf_bytes,
+                file_name=f"Informe_Energetico_{pozo_elegido}_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf",
+                mime="application/pdf",
+                key=f"dl_pdf_energ_{pozo_elegido}",
             )
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["L2 (A)"],
-                    mode="lines+markers",
-                    name="L2 (A)",
-                    line=dict(color="#FFD700", width=1.8),
-                    marker=dict(size=3.5, color="#FFD700"),
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L2: <b>%{y:.2f} A</b><extra></extra>",
-                ),
-                row=1,
-                col=1,
-            )
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["L3 (A)"],
-                    mode="lines+markers",
-                    name="L3 (A)",
-                    line=dict(color="#FF8C00", width=1.8),
-                    marker=dict(size=3.5, color="#FF8C00"),
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>L3: <b>%{y:.2f} A</b><extra></extra>",
-                ),
-                row=1,
-                col=1,
-            )
-
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["V_L1 (V)"],
-                    mode="lines+markers",
-                    name="V_L1 (V)",
-                    line=dict(color="#00E5FF", width=2),
-                    marker=dict(size=4, color="#00E5FF"),
-                    fill="tozeroy",
-                    fillcolor="rgba(0, 229, 255, 0.12)",
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L1: <b>%{y:.0f} V</b><extra></extra>",
-                ),
-                row=2,
-                col=1,
-            )
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["V_L2 (V)"],
-                    mode="lines+markers",
-                    name="V_L2 (V)",
-                    line=dict(color="#22C55E", width=1.8),
-                    marker=dict(size=3.5, color="#22C55E"),
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L2: <b>%{y:.0f} V</b><extra></extra>",
-                ),
-                row=2,
-                col=1,
-            )
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["V_L3 (V)"],
-                    mode="lines+markers",
-                    name="V_L3 (V)",
-                    line=dict(color="#FACC15", width=1.8),
-                    marker=dict(size=3.5, color="#FACC15"),
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>V_L3: <b>%{y:.0f} V</b><extra></extra>",
-                ),
-                row=2,
-                col=1,
-            )
-
-            fig_det.add_trace(
-                go.Scatter(
-                    x=df_hist_p["fecha"],
-                    y=df_hist_p["D_I (%)"],
-                    mode="lines+markers",
-                    name="D_I (%)",
-                    line=dict(color="#00E5FF", width=2.1),
-                    marker=dict(size=4, color="#00E5FF"),
-                    fill="tozeroy",
-                    fillcolor="rgba(0, 229, 255, 0.16)",
-                    hovertemplate="%{x|%d/%m/%Y %H:%M}<br>D_I: <b>%{y:.2f}%</b><extra></extra>",
-                ),
-                row=3,
-                col=1,
-            )
-            fig_det.add_hline(y=3.0, line_dash="dash", line_color="#22C55E", row=3, col=1)
-            fig_det.add_hline(y=5.0, line_dash="dash", line_color="#FFD700", row=3, col=1)
-            fig_det.add_hline(y=10.0, line_dash="dash", line_color="#FF4C4C", row=3, col=1)
-
-            _aplicar_estilo_hud_grafico(fig_det, height=690, hovermode="x unified")
-            fig_det.update_layout(
-                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, bgcolor="rgba(0,0,0,0)"),
-            )
-            fig_det.update_yaxes(title_text="Corriente (A)", row=1, col=1)
-            fig_det.update_yaxes(title_text="Voltaje (V)", row=2, col=1)
-            fig_det.update_yaxes(title_text="D_I (%)", row=3, col=1)
-            fig_det.update_xaxes(title_text="Fecha / Hora", row=3, col=1)
-
-            st.plotly_chart(fig_det, use_container_width=True)
-
-        # --- INFORME EJECUTIVO EN PANTALLA ---
-        sec = _construir_secciones_informe(pozo_elegido, info_p, bajones_info, float(umbral_bajon_pct))
-
-        st.markdown(
-            f'<div style="font-size:11px;letter-spacing:1.2px;color:#38bdf8;font-weight:700;">MONITOREO ELECTROMECÁNICO</div>'
-            f'<div style="font-size:12px;letter-spacing:0.8px;color:{sec["condicion_color"]};font-weight:700;margin-top:2px;">{sec["condicion_badge"]}</div>'
-            f'<div style="font-size:26px;font-weight:800;color:#ffffff;margin-top:2px;">POZO {pozo_elegido}</div>'
-            f'<div style="font-size:12px;color:#94a3b8;margin-bottom:14px;">{sec["periodo_txt"]}</div>',
-            unsafe_allow_html=True,
-        )
-
-        st.markdown("##### 1. RESUMEN DEL ESTADO OPERATIVO")
-        r1c1, r1c2 = st.columns(2)
-        with r1c1:
-            st.markdown(
-                f'<div style="font-size:24px;font-weight:800;color:#FF4C4C;">{sec["di_str"]}</div>'
-                f'<div style="font-size:12px;color:#cbd5e1;margin-bottom:10px;">Desbalance de corriente</div>',
-                unsafe_allow_html=True,
-            )
-        with r1c2:
-            st.markdown(
-                f'<div style="font-size:24px;font-weight:800;color:#22C55E;">{sec["dv_str"]}</div>'
-                f'<div style="font-size:12px;color:#cbd5e1;margin-bottom:10px;">Desbalance de voltaje</div>',
-                unsafe_allow_html=True,
-            )
-
-        r2c1, r2c2 = st.columns(2)
-        with r2c1:
-            st.markdown(
-                f'<div style="font-size:24px;font-weight:800;color:#ffffff;">{sec["iprom_str"]}</div>'
-                f'<div style="font-size:12px;color:#cbd5e1;margin-bottom:12px;">Corriente promedio</div>',
-                unsafe_allow_html=True,
-            )
-        with r2c2:
-            st.markdown(
-                f'<div style="font-size:24px;font-weight:800;color:#ffffff;">{sec["vprom_str"]}</div>'
-                f'<div style="font-size:12px;color:#cbd5e1;margin-bottom:12px;">Voltaje promedio</div>',
-                unsafe_allow_html=True,
-            )
-
-        st.markdown("##### 2. PRINCIPAL HALLAZGO")
-        st.markdown(
-            '<div style="display:flex;justify-content:space-between;font-size:13px;color:#cbd5e1;margin-bottom:8px;">'
-            '<b>Distribución de corriente</b><span>Amperes</span></div>',
-            unsafe_allow_html=True,
-        )
-        max_bar_i = max(sec["l1_val"], sec["l2_val"], sec["l3_val"], 1.0)
-        _render_barra_fase("L1", sec["l1_val"], max_bar_i, sec["fase_max_i"] == "L1")
-        _render_barra_fase("L2", sec["l2_val"], max_bar_i, sec["fase_max_i"] == "L2")
-        _render_barra_fase("L3", sec["l3_val"], max_bar_i, sec["fase_max_i"] == "L3")
-
-        st.markdown(
-            f'<div style="font-size:13px;color:#e2e8f0;margin-top:6px;margin-bottom:14px;">'
-            f'<b>Diagnóstico:</b> {sec["hallazgo_diag"]}</div>',
-            unsafe_allow_html=True,
-        )
-
-        st.markdown("##### 3. CALIDAD DEL SUMINISTRO ELÉCTRICO")
-        st.markdown(
-            f'<div style="font-size:13px;font-weight:700;color:#ffffff;">Eventos de caída de tensión</div>'
-            f'<div style="font-size:24px;font-weight:800;color:#38bdf8;margin:2px 0 6px 0;">{sec["n_baj"]}</div>'
-            f'<div style="font-size:13px;color:#cbd5e1;margin-bottom:14px;">{sec["calidad_txt"]}</div>',
-            unsafe_allow_html=True,
-        )
-
-        st.markdown("##### 4. DICTAMEN Y ACCIONES RECOMENDADAS")
-        st.markdown(
-            '<div style="font-size:11px;font-weight:700;letter-spacing:0.6px;color:#FF4C4C;margin-bottom:6px;">PRIORIDAD ALTA DE INSPECCIÓN</div>',
-            unsafe_allow_html=True,
-        )
-        for idx_acc, acc_txt in enumerate(sec["acciones"], start=1):
-            st.markdown(f"{idx_acc}. {acc_txt}")
-
-        st.markdown("##### 5. CONCLUSIÓN EJECUTIVA")
-        st.markdown(sec["conclusion_txt"])
-        st.caption(sec["fuente_txt"])
-
-        grafico_png_bytes = _exportar_grafico_png_bytes(fig_det)
-        pdf_bytes = _generar_pdf_informe_ejecutivo(
-            pozo_elegido,
-            info_p,
-            sec,
-            bajones_info,
-            grafico_png_bytes=grafico_png_bytes,
-        )
-        st.download_button(
-            label="📥 Descargar Informe Ejecutivo en PDF",
-            data=pdf_bytes,
-            file_name=f"informe_ejecutivo_{str(pozo_elegido).replace(' ', '_')}.pdf",
-            mime="application/pdf",
-            key=f"btn_pdf_{pozo_elegido}",
-        )
 
 
 if tab_activa == "energetico":
+    st.markdown('<div class="titulo-superior">ANÁLISIS ENERGÉTICO DE POZOS</div>', unsafe_allow_html=True)
     render_pestana_energetico()
