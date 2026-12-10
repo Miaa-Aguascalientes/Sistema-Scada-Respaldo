@@ -7298,11 +7298,6 @@ def _construir_figura_pozo_30d(pozo_elegido: str, df_hist_p: pd.DataFrame) -> go
 def render_pestana_energetico():
     st.markdown("### ⚡ Análisis Energético: Corrientes (L1 / L2 / L3) y Voltajes (voltaje_L1 / L2 / L3)")
 
-    if st.session_state.get("acceso_energetico_ok"):
-        if st.button("🔒 Bloquear acceso", key="btn_bloquear_energetico"):
-            st.session_state.acceso_energetico_ok = False
-            st.rerun()
-
     df_energ, meta_pozos, diag_info, motivo_vacio = construir_analisis_corrientes_pozos(
         incluir_ref_30d=True
     )
@@ -7608,8 +7603,6 @@ def render_pestana_energetico():
             )
 
 
-# --- ACTIVACIÓN DESDE EL BOTÓN DE ANÁLISIS ENERGÉTICO ---
-# Si ya tenías un botón que cambia `tab_activa` o activa `solicitar_clave_energetico`:
 if st.session_state.get("solicitar_clave_energetico") and not st.session_state.get("acceso_energetico_ok"):
     _modal_password_energetico()
 
